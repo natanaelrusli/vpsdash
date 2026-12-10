@@ -16,6 +16,7 @@ import Security from '@/pages/security'
 import Projects from '@/pages/projects'
 import TerminalPage from '@/pages/terminal'
 import Tasks from '@/pages/tasks'
+import Bandwidth from '@/pages/bandwidth'
 import ActivityPage from '@/pages/activity'
 
 type Auth = 'checking' | 'in' | 'out'
@@ -46,6 +47,7 @@ export default function App() {
               <Route path="processes" element={<Processes />} />
               <Route path="alerts" element={<Alerts />} />
               <Route path="domains" element={<Domains />} />
+              <Route path="bandwidth" element={<Bandwidth />} />
               <Route path="security" element={<Security />} />
               <Route path="projects" element={<Projects />} />
               <Route path="terminal" element={<TerminalPage />} />

@@ -128,3 +128,7 @@
     @apply font-sans;
     }
 }
+
+/* data-viz series colours (categorical slots 1 and 2; dark values stepped for the dark surface) */
+:root { --viz-1: #257de0; --viz-2: #f47230; }
+.dark { --viz-1: #338ced; --viz-2: #e76624; }

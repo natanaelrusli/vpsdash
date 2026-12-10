@@ -360,7 +360,9 @@ async function doAction(s, action, who, opts = {}) {
 
 const doms = require('./domains')({ conf, run, DATA, loadJson, saveJson, audit, byName });
 const jobs = require('./jobs')({ audit, loadJson, saveJson });
-const ops = require('./ops')({ conf, run, evaluate, doms, jobs });
+const bw = require('./bandwidth')({ loadJson, saveJson, conf, evaluate });
+const uptime = require('./uptime')({ loadJson, saveJson });
+const ops = require('./ops')({ conf, run, evaluate, doms, jobs, uptime });
 const projects = require('./projects')({ conf, run, jobs });
 const tasks = require('./tasks')({ DATA, loadJson, saveJson, audit, pushAlert });
 const activity = require('./activity')({ run, jobs, tasks, getHistory: () => history, ops, conf });
@@ -541,6 +543,12 @@ const server = http.createServer(async (req, res) => {
     }
     // ----- domains overview, certs, security, firewall -----
     if (p === '/api/domains-overview' && req.method === 'GET') return send(res, 200, await ops.domainsOverview());
+    if (p === '/api/uptime' && req.method === 'GET') {
+      const monitors = (await ops.monitors()).sort((a, b) => (a.ok === false ? -1 : 0) - (b.ok === false ? -1 : 0) || a.host.localeCompare(b.host));
+      const c = monitors.filter((m) => m.checked); const avg = (k) => { const v = c.map((m) => m.uptime[k]).filter((x) => x != null); return v.length ? +(v.reduce((a, b) => a + b, 0) / v.length).toFixed(3) : null; };
+      return send(res, 200, { monitors, interval: 60, totals: { up: c.filter((m) => m.ok).length, down: c.filter((m) => !m.ok).length, pending: monitors.length - c.length, h24: avg('h24'), d7: avg('d7'), d30: avg('d30'), incidents24h: c.reduce((a, m) => a + m.incidents24h, 0) } });
+    }
+    if (p === '/api/bandwidth' && req.method === 'GET') return send(res, 200, bw.overview(url.searchParams.get('range') || '24h', url.searchParams.get('iface') || 'all'));
     if (p === '/api/certs/renew' && req.method === 'POST') { const b = await readBody(req); return send(res, 200, { ok: true, job: ops.renew(b.dryRun === true, clientIp(req)).id }); }
     if (p === '/api/firewall' && req.method === 'GET') return send(res, 200, await ops.firewall());
     if (p === '/api/security' && req.method === 'GET') return send(res, 200, await ops.security(url.searchParams.get('fresh') === '1'));

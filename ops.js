@@ -4,7 +4,7 @@ const fs = require('fs');
 const https = require('https');
 const http = require('http');
 
-module.exports = function ops({ conf, run, evaluate, doms, jobs }) {
+module.exports = function ops({ conf, run, evaluate, doms, jobs, uptime }) {
   const LE = '/etc/letsencrypt/live';
   const WARN_DAYS = (conf.alerts && conf.alerts.certWarnDays) || 14;
 
@@ -64,9 +64,11 @@ module.exports = function ops({ conf, run, evaluate, doms, jobs }) {
         const prev = pub.get(host) || { hist: [] };
         const hist = [...prev.hist, r.ok].slice(-HIST);
         pub.set(host, { ...r, at: Date.now(), hist, tls });
+        uptime.record(host, r);
         evaluate('pub:' + host, !r.ok, `${host} is unreachable`, r.error || '', 3);
       }));
       for (const h of [...pub.keys()]) if (!ts.some((t) => t.host === h)) pub.delete(h);
+      uptime.prune(ts.map((t) => t.host));
     } catch (e) { console.error('[pub] check failed:', e.message); }
   }
   async function checkCerts() {
@@ -147,5 +149,6 @@ module.exports = function ops({ conf, run, evaluate, doms, jobs }) {
     ...(mode === 'security' ? [{ cmd: 'sudo', args: ['-n', 'unattended-upgrade', '-v'], timeout: 30 * 60e3 }] : mode === 'all' ? [{ cmd: 'sudo', args: [...DEB, 'apt-get', '-y', 'upgrade'], timeout: 30 * 60e3 }] : []),
   ], who, () => { secCache.t = 0; }, 'updates');
 
-  return { certs, domainsOverview, renew, firewall, security, updates };
+  const monitors = async () => (await targets()).map(({ host, tls }) => uptime.summary(host, tls));
+  return { monitors, certs, domainsOverview, renew, firewall, security, updates };
 };
