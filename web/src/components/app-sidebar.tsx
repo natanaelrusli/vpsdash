@@ -1,5 +1,5 @@
 import { NavLink, useLocation } from 'react-router'
-import { Activity, Bell, FolderGit2, Globe, LayoutDashboard, LogOut, Server, ShieldCheck, TerminalSquare } from 'lucide-react'
+import { Activity, Bell, FolderGit2, Globe, ListChecks, LayoutDashboard, LogOut, Server, ShieldCheck, TerminalSquare } from 'lucide-react'
 import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarMenu, SidebarMenuBadge, SidebarMenuButton, SidebarMenuItem, SidebarRail } from '@/components/ui/sidebar'
 import { isDown } from '@/components/status-banner'
 import { useDashboard } from '@/hooks/use-dashboard'
@@ -17,6 +17,7 @@ const MONITOR: NavItem[] = [
 const WORK: NavItem[] = [
   { to: '/projects', title: 'Projects', icon: FolderGit2 },
   { to: '/terminal', title: 'Terminal', icon: TerminalSquare },
+  { to: '/tasks', title: 'Tasks', icon: ListChecks },
 ]
 export const NAV: NavItem[] = [...MONITOR, ...WORK]
 

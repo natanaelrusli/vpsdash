@@ -362,6 +362,7 @@ const doms = require('./domains')({ conf, run, DATA, loadJson, saveJson, audit, 
 const jobs = require('./jobs')({ audit });
 const ops = require('./ops')({ conf, run, evaluate, doms, jobs });
 const projects = require('./projects')({ conf, run, jobs });
+const tasks = require('./tasks')({ DATA, loadJson, saveJson, audit, pushAlert });
 
 // Scheduled backups (default: daily) + alert when an app has no recent backup.
 const BK_HOURS = (conf.backups && conf.backups.intervalHours) || 24;
@@ -558,9 +559,21 @@ const server = http.createServer(async (req, res) => {
       if (m[2] === 'delete') audit(clientIp(req), `project delete ${m[1]}`);
       return send(res, r.status, r.body);
     }
+    // ----- background tasks -----
+    if (p === '/api/tasks' && req.method === 'GET') return send(res, 200, { tasks: tasks.list(), home: process.env.HOME });
+    if (p === '/api/tasks' && req.method === 'POST') { const r = tasks.start(await readBody(req), clientIp(req)); return send(res, r.status, r.body); }
+    if ((m = p.match(/^\/api\/tasks\/(\w+)\/(stop|rerun|delete)$/)) && req.method === 'POST') {
+      const r = m[2] === 'stop' ? tasks.stop(m[1], clientIp(req)) : m[2] === 'rerun' ? tasks.rerun(m[1], clientIp(req)) : tasks.remove(m[1], clientIp(req));
+      return send(res, r.status, r.body);
+    }
+    if ((m = p.match(/^\/api\/tasks\/(\w+)\/log$/)) && req.method === 'GET') {
+      const r = tasks.tail(m[1], parseInt(url.searchParams.get('from') || '-1', 10)); return r ? send(res, 200, r) : send(res, 404, { error: 'unknown task' });
+    }
+    // ----- background terminals -----
+    if (p === '/api/terminal/sessions' && req.method === 'POST') { const r = await term.create(await readBody(req), clientIp(req)); return send(res, r.status, r.body); }
     // ----- terminal helpers -----
     if (p === '/api/terminal/dirs' && req.method === 'GET') return send(res, 200, { dirs: projects.termDirs(), sessions: await term.sessions() });
-    if (p === '/api/terminal/kill' && req.method === 'POST') { const b = await readBody(req); return send(res, 200, { ok: await term.kill(String(b.dir || '')) }); }
+    if (p === '/api/terminal/kill' && req.method === 'POST') { const b = await readBody(req); return send(res, 200, { ok: b.session ? await term.killSession(b.session) : await term.kill(String(b.dir || '')) }); }
     send(res, 404, { error: 'not found' });
   } catch (e) { console.error(e); send(res, 500, { error: 'server error' }); }
 });

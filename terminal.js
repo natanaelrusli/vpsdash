@@ -11,6 +11,7 @@ const frame = (op, payload) => {
   const head = len < 126 ? Buffer.from([0x80 | op, len]) : len < 65536 ? Buffer.from([0x80 | op, 126, len >> 8, len & 255]) : (() => { const b = Buffer.alloc(10); b[0] = 0x80 | op; b[1] = 127; b.writeBigUInt64BE(BigInt(len), 2); return b; })();
   return Buffer.concat([head, payload]);
 };
+const NAME_RE = /^[A-Za-z0-9_-]{1,40}$/;
 const sessionName = (dir) => 'vd-' + path.basename(dir).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 30) + '-' + crypto.createHash('sha1').update(dir).digest('hex').slice(0, 6);
 
 module.exports = function terminal({ server, isAuthed, run, audit, clientIp }) {
@@ -33,7 +34,9 @@ module.exports = function terminal({ server, isAuthed, run, audit, clientIp }) {
     socket.write(['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade', `Sec-WebSocket-Accept: ${crypto.createHash('sha1').update(key + GUID).digest('base64')}`, '', ''].join('\r\n'));
     socket.setNoDelay(true);
 
-    const sess = sessionName(dir);
+    const named = url.searchParams.get('session');
+    if (named && !NAME_RE.test(named)) return deny(400, 'Bad session');
+    const sess = named ? 'vd-' + named : sessionName(dir);
     audit(clientIp(req), `terminal open ${dir}`);
     live++;
     const child = spawn('python3', ['-I', HELPER, dir, sess], { stdio: ['pipe', 'pipe', 'inherit', 'pipe'], env: process.env });
@@ -77,10 +80,28 @@ module.exports = function terminal({ server, isAuthed, run, audit, clientIp }) {
     });
   });
 
+  const lastLine = async (name) => {
+    const r = await run('tmux', ['capture-pane', '-p', '-t', name, '-S', '-8']);
+    return r.stdout.split('\n').map((l) => l.trimEnd()).filter(Boolean).slice(-1)[0] || '';
+  };
   const sessions = async () => {
     const r = await run('tmux', ['list-sessions', '-F', '#{session_name}\t#{session_path}\t#{session_attached}\t#{session_created}']);
-    return r.stdout.split('\n').filter((l) => l.startsWith('vd-')).map((l) => { const [name, p, att, created] = l.split('\t'); return { name, path: p, attached: +att, created: +created * 1000 }; });
+    const rows = r.stdout.split('\n').filter((l) => l.startsWith('vd-')).map((l) => { const [name, p, att, created] = l.split('\t'); return { name: name.slice(3), path: p, attached: +att, created: +created * 1000 }; });
+    return Promise.all(rows.map(async (x) => ({ ...x, preview: (await lastLine('vd-' + x.name)).slice(0, 160) })));
   };
+  // Create a detached session; with a command it runs in the background and the shell stays open afterwards.
+  const create = async ({ name, dir, command }, who) => {
+    if (!NAME_RE.test(String(name || ''))) return { status: 400, body: { error: 'Name: letters, digits, - and _ (max 40)' } };
+    const d = allowedDir(dir || HOME); if (!d) return { status: 400, body: { error: 'Folder must exist inside the home directory' } };
+    const cmd = String(command || '').trim(); if (cmd.length > 4000) return { status: 400, body: { error: 'Command too long' } };
+    const args = ['new-session', '-d', '-s', 'vd-' + name, '-c', d, ...(cmd ? ['bash', '-lc', `${cmd}\n\nexec bash -l`] : [])];
+    const r = await run('tmux', args);
+    if (!r.ok) return { status: /duplicate/.test(r.stderr) ? 409 : 500, body: { error: /duplicate/.test(r.stderr) ? `A terminal named "${name}" already exists` : (r.stderr || 'could not start tmux').trim() } };
+    await run('tmux', ['set-option', '-t', 'vd-' + name, 'status', 'off']); await run('tmux', ['set-option', '-t', 'vd-' + name, 'mouse', 'on']);
+    audit(who, `terminal create ${name}${cmd ? ' (command)' : ''}`);
+    return { status: 200, body: { ok: true } };
+  };
+  const killSession = async (name) => NAME_RE.test(String(name)) && (await run('tmux', ['kill-session', '-t', 'vd-' + name])).ok;
   const kill = async (dir) => { const d = allowedDir(dir); if (!d) return false; return (await run('tmux', ['kill-session', '-t', sessionName(d)])).ok; };
-  return { sessions, kill, allowedDir };
+  return { sessions, create, killSession, kill, allowedDir };
 };
