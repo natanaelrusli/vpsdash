@@ -1,0 +1,117 @@
+{
+  "host": "127.0.0.1",
+  "port": 4100,
+  "passwordHash": "run: node server.js passwd <password>",
+  "vpsctl": "/home/ubuntu/.local/bin/vpsctl",
+  "links": [
+    {
+      "label": "Grafana",
+      "url": "http://YOUR.SERVER.IP:3030"
+    }
+  ],
+  "services": [
+    {
+      "name": "kinsen",
+      "label": "Kinsen API",
+      "unit": "kinsen-api",
+      "group": "apps",
+      "health": "http://127.0.0.1:3001/api/health",
+      "actions": [
+        "restart",
+        "start",
+        "stop",
+        "deploy"
+      ],
+      "deployApp": "kinsen",
+      "backup": {
+        "path": "/var/lib/app/app.sqlite",
+        "keep": 20
+      },
+      "port": 8080
+    },
+    {
+      "name": "aeris-hotel",
+      "label": "Aeris Hotel",
+      "unit": "aeris-hotel",
+      "group": "apps",
+      "health": "http://127.0.0.1:3000/",
+      "actions": [
+        "restart",
+        "start",
+        "stop",
+        "deploy"
+      ],
+      "deployApp": "aeris-hotel"
+    },
+    {
+      "name": "issue-bot",
+      "label": "Telegram Issue Bot",
+      "unit": "issue-bot",
+      "group": "apps",
+      "actions": [
+        "restart",
+        "start",
+        "stop",
+        "deploy"
+      ],
+      "deployApp": "issue-bot"
+    },
+    {
+      "name": "nginx",
+      "label": "nginx",
+      "unit": "nginx",
+      "group": "infra",
+      "actions": [
+        "restart"
+      ]
+    },
+    {
+      "name": "grafana",
+      "label": "Grafana",
+      "unit": "grafana-server",
+      "group": "infra",
+      "actions": [
+        "restart"
+      ]
+    },
+    {
+      "name": "prometheus",
+      "label": "Prometheus",
+      "unit": "prometheus",
+      "group": "infra",
+      "actions": [
+        "restart"
+      ]
+    },
+    {
+      "name": "node-exporter",
+      "label": "Node exporter",
+      "unit": "prometheus-node-exporter",
+      "group": "infra",
+      "actions": [
+        "restart"
+      ]
+    }
+  ],
+  "alerts": {
+    "thresholds": {
+      "disk": 85,
+      "mem": 90,
+      "swap": 80,
+      "downChecks": 2
+    }
+  },
+  "domains": {
+    "root": "example.com",
+    "serverIp": "YOUR.SERVER.IP"
+  },
+  "offsite_example_remove_underscore": {
+    "endpoint": "https://<id>.r2.cloudflarestorage.com",
+    "region": "auto",
+    "bucket": "",
+    "accessKeyId": "",
+    "secretAccessKey": "",
+    "prefix": "vpsdash"
+  },
+  "_comment": "Copy to config.json (chmod 600). Rename 'offsite_example_remove_underscore' to 'offsite' to enable off-site backups."
+}

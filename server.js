@@ -1,0 +1,568 @@
+#!/usr/bin/env node
+// vpsdash - small web console to monitor and manage services on this VM.
+// Zero dependencies. Binds to localhost; put HTTPS (tunnel/proxy) in front.
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { execFile, spawn } = require('child_process');
+
+const ROOT = __dirname;
+const CONF_PATH = process.env.VPSDASH_CONF || path.join(ROOT, 'config.json');
+const conf = JSON.parse(fs.readFileSync(CONF_PATH, 'utf8'));
+
+// ---------- password handling ----------
+function hashPw(pw, salt = crypto.randomBytes(16).toString('hex')) {
+  return salt + ':' + crypto.scryptSync(pw, salt, 32).toString('hex');
+}
+function checkPw(pw, stored) {
+  const [salt, h] = stored.split(':');
+  const a = Buffer.from(crypto.scryptSync(pw, salt, 32).toString('hex'));
+  const b = Buffer.from(h);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+if (process.argv[2] === 'passwd') {
+  const pw = process.argv[3];
+  if (!pw || pw.length < 8) { console.error('usage: node server.js passwd <new password, 8+ chars>'); process.exit(1); }
+  conf.passwordHash = hashPw(pw);
+  fs.writeFileSync(CONF_PATH, JSON.stringify(conf, null, 2), { mode: 0o600 });
+  console.log('password updated (restart the service: sudo systemctl restart vpsdash)');
+  process.exit(0);
+}
+
+// ---------- helpers ----------
+const run = (cmd, args, opts = {}) => new Promise((resolve) => {
+  execFile(cmd, args, { timeout: 15000, maxBuffer: 4 * 1024 * 1024, ...opts }, (err, stdout, stderr) =>
+    resolve({ ok: !err, code: err && err.code, stdout: stdout || '', stderr: stderr || '' }));
+});
+const byName = (n) => conf.services.find((s) => s.name === n);
+
+// ---------- system metrics (sampled in background) ----------
+const HISTORY = 120; // 120 samples * 5s = 10 min
+const hist = { cpu: [], mem: [], load: [] };
+let lastCpu = null;
+function readCpu() {
+  const l = fs.readFileSync('/proc/stat', 'utf8').split('\n')[0].trim().split(/\s+/).slice(1).map(Number);
+  const idle = l[3] + l[4]; const total = l.reduce((a, b) => a + b, 0);
+  return { idle, total };
+}
+function meminfo() {
+  const m = {};
+  for (const line of fs.readFileSync('/proc/meminfo', 'utf8').split('\n')) {
+    const [k, v] = line.split(':'); if (v) m[k] = parseInt(v, 10) * 1024;
+  }
+  return m;
+}
+function sample() {
+  const c = readCpu(); let cpu = 0;
+  if (lastCpu) cpu = Math.max(0, Math.min(100, 100 * (1 - (c.idle - lastCpu.idle) / Math.max(1, c.total - lastCpu.total))));
+  lastCpu = c;
+  const m = meminfo();
+  const mem = 100 * (1 - m.MemAvailable / m.MemTotal);
+  const push = (a, v) => { a.push(+v.toFixed(1)); if (a.length > HISTORY) a.shift(); };
+  push(hist.cpu, cpu); push(hist.mem, mem); push(hist.load, os.loadavg()[0]);
+}
+sample(); setInterval(sample, 5000).unref();
+
+async function systemInfo() {
+  const m = meminfo();
+  const df = await run('df', ['-B1', '--output=size,used,avail', '/']);
+  const [size, used, avail] = (df.stdout.trim().split('\n')[1] || '').trim().split(/\s+/).map(Number);
+  const ps = await run('ps', ['-eo', 'pid,comm,%cpu,rss', '--sort=-rss']);
+  const top = ps.stdout.trim().split('\n').slice(1, 9).map((l) => {
+    const p = l.trim().split(/\s+/); return { pid: +p[0], name: p[1], cpu: +p[2], rss: +p[3] * 1024 };
+  });
+  return {
+    hostname: os.hostname(), uptime: os.uptime(), cores: os.cpus().length, load: os.loadavg(),
+    cpu: hist.cpu[hist.cpu.length - 1] || 0,
+    mem: { total: m.MemTotal, available: m.MemAvailable, swapTotal: m.SwapTotal, swapFree: m.SwapFree },
+    disk: { size, used, avail }, top, history: hist,
+  };
+}
+
+// ---------- services ----------
+async function serviceInfo(s) {
+  const r = await run('systemctl', ['show', s.unit, '-p', 'ActiveState,SubState,MainPID,MemoryCurrent,NRestarts,ActiveEnterTimestampMonotonic']);
+  const p = {}; for (const l of r.stdout.split('\n')) { const i = l.indexOf('='); if (i > 0) p[l.slice(0, i)] = l.slice(i + 1); }
+  let mem = /^\d+$/.test(p.MemoryCurrent || '') ? +p.MemoryCurrent : null;
+  if (mem === null && +p.MainPID > 0) {
+    try { const st = fs.readFileSync(`/proc/${p.MainPID}/status`, 'utf8'); const mm = st.match(/VmRSS:\s+(\d+)/); if (mm) mem = +mm[1] * 1024; } catch {}
+  }
+  let uptime = null;
+  if (p.ActiveState === 'active' && +p.ActiveEnterTimestampMonotonic > 0) {
+    const nowMono = parseFloat(fs.readFileSync('/proc/uptime', 'utf8').split(' ')[0]);
+    uptime = Math.max(0, Math.round(nowMono - +p.ActiveEnterTimestampMonotonic / 1e6));
+  }
+  let health = null;
+  if (s.health) health = await probe(s.health);
+  return {
+    name: s.name, label: s.label || s.name, group: s.group || 'apps', unit: s.unit,
+    state: p.ActiveState || 'unknown', sub: p.SubState || '', pid: +p.MainPID || 0, mem, uptime,
+    restarts: +p.NRestarts || 0, health, actions: s.actions || ['restart'], deployApp: s.deployApp || null,
+    version: s.deployApp ? await runningVersion(s.deployApp) : null,
+    backup: !!s.backup,
+    port: s.port || (s.health && +(s.health.match(/:(\d+)/) || [])[1]) || null, domains: doms.summary(s.name),
+  };
+}
+function probe(url) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const req = http.get(url, { timeout: 3000 }, (res) => { res.resume(); resolve({ status: res.statusCode, ms: Date.now() - t0 }); });
+    req.on('timeout', () => { req.destroy(); resolve({ status: 0, ms: null }); });
+    req.on('error', () => resolve({ status: 0, ms: null }));
+  });
+}
+
+const busy = new Set();
+const audit = (who, msg) => console.log(`[audit] ${new Date().toISOString()} ${who} ${msg}`);
+
+const VPSCTL_ENV = () => ({ ...process.env, PATH: `${process.env.HOME}/.local/bin:${process.env.PATH}` });
+const TAG_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+// Running version per app (git tag if exactly on one, else short sha), cached briefly.
+const vcache = new Map();
+function appDir(app) {
+  try {
+    const f = fs.readFileSync(path.join(process.env.HOME, '.config/vpsctl/apps.conf'), 'utf8');
+    const line = f.split('\n').find((l) => !l.trim().startsWith('#') && l.split('|')[0] === app);
+    return line ? line.split('|')[1] : null;
+  } catch { return null; }
+}
+async function runningVersion(app) {
+  const c = vcache.get(app);
+  if (c && Date.now() - c.t < 15000) return c.v;
+  const dir = appDir(app);
+  let v = null;
+  if (dir) {
+    const tag = await run('git', ['-C', dir, 'describe', '--tags', '--abbrev=0'], { timeout: 5000 });
+    const ahead = tag.ok ? await run('git', ['-C', dir, 'rev-list', '--count', `${tag.stdout.trim()}..HEAD`], { timeout: 5000 }) : null;
+    const sha = await run('git', ['-C', dir, 'rev-parse', '--short', 'HEAD'], { timeout: 5000 });
+    const br = await run('git', ['-C', dir, 'branch', '--show-current'], { timeout: 5000 });
+    if (sha.ok) v = { tag: tag.ok ? tag.stdout.trim() : '', ahead: ahead && ahead.ok ? parseInt(ahead.stdout, 10) || 0 : 0, sha: sha.stdout.trim(), branch: br.stdout.trim() };
+  }
+  vcache.set(app, { t: Date.now(), v });
+  return v;
+}
+
+async function getVersions(s) {
+  if (!s.deployApp) return null;
+  const r = await run(conf.vpsctl || 'vpsctl', ['versions', s.deployApp], { timeout: 30000, env: VPSCTL_ENV() });
+  if (!r.ok) return null;
+  const rows = r.stdout.split('\n').filter(Boolean).map((l) => l.split('\t'));
+  const cur = rows.shift() || [];
+  return {
+    current: { ref: cur[1] || '', sha: cur[2] || '', tag: cur[3] || '' },
+    tags: rows.map(([tag, sha, date, subject]) => ({ tag, sha, date, subject })),
+  };
+}
+
+
+// ---------- persistent data: deploy history, backups, alerts ----------
+const DATA = path.join(ROOT, 'data');
+const BACKUPS = path.join(DATA, 'backups');
+fs.mkdirSync(BACKUPS, { recursive: true, mode: 0o700 });
+const loadJson = (f, d) => { try { return JSON.parse(fs.readFileSync(path.join(DATA, f), 'utf8')); } catch { return d; } };
+const saveJson = (f, v) => { const t = path.join(DATA, f + '.tmp'); fs.writeFileSync(t, JSON.stringify(v), { mode: 0o600 }); fs.renameSync(t, path.join(DATA, f)); };
+let history = loadJson('history.json', []);        // newest last
+let alertLog = loadJson('alerts.json', []);        // newest last
+const addHistory = (e) => { history.push({ id: crypto.randomBytes(4).toString('hex'), ts: Date.now(), ...e }); history = history.slice(-300); saveJson('history.json', history); };
+
+const zlib = require('zlib');
+const { pipeline } = require('stream/promises');
+const stamp = () => new Date().toISOString().replace(/[:T.]/g, '-').slice(0, 23);
+
+const off = require('./offsite')(conf);
+let offsiteState = loadJson('offsite.json', {});   // "service/file" -> upload ts
+const isDirBackup = (cfg) => cfg && cfg.type === 'dir';
+
+// Backup of an app's data: consistent online SQLite snapshot (VACUUM INTO) or a tarball of a directory; gzipped, with
+// local retention and optional off-site upload (S3-compatible).
+async function makeBackup(s, label = '') {
+  const cfg = s.backup; if (!cfg || !cfg.path) return { ok: false, error: 'no backup configured' };
+  const dir = path.join(BACKUPS, s.name); fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tag = `${s.name}-${stamp()}${label ? '-' + label.replace(/[^\w.-]/g, '') : ''}`;
+  let file, raw;
+  try {
+    if (isDirBackup(cfg)) {
+      file = tag + '.tar.gz'; raw = path.join(dir, file);
+      const t = spawn('sudo', ['-n', 'tar', '-czf', '-', '-C', path.dirname(cfg.path), path.basename(cfg.path)], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let err = ''; t.stderr.on('data', (d) => { err += d; });
+      await Promise.all([pipeline(t.stdout, fs.createWriteStream(raw, { mode: 0o600 })), new Promise((res, rej) => t.on('close', (c) => (c === 0 || c === 1 ? res() : rej(new Error(err.trim().slice(-300) || 'tar failed')))))]);
+    } else {
+      raw = path.join(dir, tag + '.sqlite'); file = tag + '.sqlite.gz';
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(cfg.path, { readOnly: true });
+      try { db.exec(`VACUUM INTO '${raw.replace(/'/g, "''")}'`); } finally { db.close(); }
+      await pipeline(fs.createReadStream(raw), zlib.createGzip({ level: 6 }), fs.createWriteStream(raw + '.gz', { mode: 0o600 }));
+      fs.unlinkSync(raw);
+    }
+  } catch (e) { try { fs.unlinkSync(raw); } catch {} try { fs.unlinkSync(raw + '.gz'); } catch {} return { ok: false, error: String(e.message || e) }; }
+  const keep = cfg.keep || 20;
+  for (const f of listBackups(s.name).slice(keep)) { try { fs.unlinkSync(path.join(dir, f.file)); delete offsiteState[`${s.name}/${f.file}`]; } catch {} }
+  let offsite = null, offsiteError;
+  if (off.enabled()) {
+    try { await off.put(off.keyFor(s.name, file), path.join(dir, file)); offsiteState[`${s.name}/${file}`] = Date.now(); offsite = true; }
+    catch (e) { offsite = false; offsiteError = e.message; }
+    saveJson('offsite.json', offsiteState);
+  }
+  return { ok: true, file, offsite, offsiteError };
+}
+function listBackups(name) {
+  const dir = path.join(BACKUPS, name);
+  try {
+    return fs.readdirSync(dir).filter((f) => f.endsWith('.gz')).map((f) => { const st = fs.statSync(path.join(dir, f)); return { file: f, size: st.size, mtime: st.mtimeMs, offsite: !!offsiteState[`${name}/${f}`] }; }).sort((a, b) => b.mtime - a.mtime);
+  } catch { return []; }
+}
+
+// Restore a backup: validate, take a safety backup, stop the service, swap the data, start it again.
+async function restoreBackup(s, file, who) {
+  const cfg = s.backup;
+  if (!cfg || !listBackups(s.name).some((f) => f.file === file)) return { status: 404, body: { error: 'backup not found' } };
+  if (busy.has(s.name)) return { status: 409, body: { error: 'another action is running for this service' } };
+  busy.add(s.name);
+  const src = path.join(BACKUPS, s.name, file); const tmp = path.join(DATA, `restore-${s.name}.tmp`);
+  const log = []; const step = (m) => log.push(m);
+  let wasActive = false;
+  try {
+    audit(who, `restore ${s.name} <- ${file}`);
+    if (isDirBackup(cfg)) {
+      if (!file.endsWith('.tar.gz')) return { status: 400, body: { error: 'this backup is not a directory archive' } };
+      const t = await run('tar', ['-tzf', src], { timeout: 60000 }); if (!t.ok) return { status: 400, body: { error: 'archive is corrupt: ' + t.stderr.slice(-200) } };
+    } else {
+      if (!file.endsWith('.sqlite.gz')) return { status: 400, body: { error: 'this backup is not a database snapshot' } };
+      await pipeline(fs.createReadStream(src), zlib.createGunzip(), fs.createWriteStream(tmp, { mode: 0o600 }));
+      const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(tmp, { readOnly: true });
+      try { const r = db.prepare('PRAGMA integrity_check').get(); if (Object.values(r)[0] !== 'ok') throw new Error('integrity check failed'); } finally { db.close(); }
+    }
+    step('Backup verified.');
+    const safety = await makeBackup(s, 'pre-restore');
+    if (!safety.ok) return { status: 200, body: { ok: false, output: `Aborted: could not take a safety backup first (${safety.error}). Nothing was changed.` } };
+    step(`Safety backup of current data: ${safety.file}`);
+    wasActive = (await run('systemctl', ['is-active', s.unit])).stdout.trim() === 'active';
+    if (wasActive) { const r = await run('sudo', ['-n', 'systemctl', 'stop', s.unit], { timeout: 60000 }); if (!r.ok) return { status: 200, body: { ok: false, output: 'Could not stop service: ' + r.stderr } }; step('Service stopped.'); }
+    if (isDirBackup(cfg)) {
+      const old = `${cfg.path}.pre-restore-${stamp()}`;
+      let r = await run('sudo', ['-n', 'mv', cfg.path, old]); if (!r.ok) throw new Error(r.stderr);
+      r = await run('sudo', ['-n', 'tar', '-xzf', src, '-C', path.dirname(cfg.path)], { timeout: 600000 });
+      if (!r.ok) { await run('sudo', ['-n', 'rm', '-rf', cfg.path]); await run('sudo', ['-n', 'mv', old, cfg.path]); throw new Error('extract failed, original restored: ' + r.stderr.slice(-200)); }
+      step(`Previous data kept at ${old} (delete it when you are sure).`);
+    } else {
+      const st = fs.statSync(cfg.path);
+      const r = await run('sudo', ['-n', 'install', '-o', String(st.uid), '-g', String(st.gid), '-m', (st.mode & 0o777).toString(8), tmp, cfg.path]); if (!r.ok) throw new Error(r.stderr);
+      await run('sudo', ['-n', 'rm', '-f', cfg.path + '-wal', cfg.path + '-shm']);
+    }
+    step('Data restored.');
+    addHistory({ app: s.name, kind: 'restore', ok: true, who, backup: file });
+    return { status: 200, body: { ok: true, output: log.join('\n') } };
+  } catch (e) {
+    addHistory({ app: s.name, kind: 'restore', ok: false, who, backup: file, note: String(e.message || e) });
+    return { status: 200, body: { ok: false, output: log.join('\n') + '\nFailed: ' + (e.message || e) } };
+  } finally {
+    if (wasActive) { await run('sudo', ['-n', 'systemctl', 'start', s.unit], { timeout: 60000 }); }
+    try { fs.unlinkSync(tmp); } catch {}
+    busy.delete(s.name);
+  }
+}
+
+// Save backup settings for a service into config.json.
+function saveBackupConfig(s, b) {
+  if (b.remove) { delete s.backup; }
+  else {
+    const type = b.type === 'dir' ? 'dir' : 'sqlite'; const p = String(b.path || '').replace(/\/+$/, '');
+    if (!path.isAbsolute(p) || p.split('/').includes('..') || p === '' ) return 'Path must be absolute';
+    let st; try { st = fs.statSync(p); } catch { return `Cannot read ${p}`; }
+    if (type === 'dir' && !st.isDirectory()) return 'Path is not a directory';
+    if (type === 'sqlite') { if (!st.isFile()) return 'Path is not a file'; const h = Buffer.alloc(15); const fd = fs.openSync(p, 'r'); fs.readSync(fd, h, 0, 15, 0); fs.closeSync(fd); if (h.toString() !== 'SQLite format 3') return 'Not a SQLite database'; }
+    const keep = Math.min(Math.max(parseInt(b.keep, 10) || 20, 1), 100);
+    s.backup = { type, path: p, keep, ...(b.auto === false ? { auto: false } : {}) };
+  }
+  const tmp = CONF_PATH + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(conf, null, 2), { mode: 0o600 }); fs.renameSync(tmp, CONF_PATH);
+  return null;
+}
+
+// Alerts: in-app feed always; optional Telegram / webhook in config.json -> "alerts".
+const acfg = conf.alerts || {};
+const TH = { disk: 85, mem: 90, swap: 80, downChecks: 2, ...(acfg.thresholds || {}) };
+const channels = () => ({ telegram: !!(acfg.telegram && acfg.telegram.botToken && acfg.telegram.chatId), webhook: !!acfg.webhookUrl });
+async function notify(text) {
+  try {
+    if (channels().telegram) await fetch(`https://api.telegram.org/bot${acfg.telegram.botToken}/sendMessage`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: acfg.telegram.chatId, text }), signal: AbortSignal.timeout(8000) });
+    if (channels().webhook) await fetch(acfg.webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(8000) });
+  } catch (e) { console.error('[alert] notify failed:', e.message); }
+}
+const host = os.hostname();
+function pushAlert(level, key, title, detail = '') {
+  alertLog.push({ id: crypto.randomBytes(4).toString('hex'), ts: Date.now(), level, key, title, detail }); alertLog = alertLog.slice(-100); saveJson('alerts.json', alertLog);
+  notify(`${level === 'ok' ? '✅' : level === 'info' ? 'ℹ️' : '🚨'} Kuro @ ${host}: ${title}${detail ? '\n' + detail : ''}`);
+}
+const alertState = new Map(); // key -> { bad: consecutive failing checks, firing }
+function evaluate(key, bad, title, detail, need) {
+  const st = alertState.get(key) || { bad: 0, firing: false };
+  st.bad = bad ? st.bad + 1 : 0;
+  if (bad && !st.firing && st.bad >= (need || TH.downChecks)) { st.firing = true; pushAlert('alert', key, title, detail); }
+  else if (!bad && st.firing) { st.firing = false; pushAlert('ok', key, `Recovered: ${title}`); }
+  alertState.set(key, st);
+}
+async function checkAlerts() {
+  try {
+    const [sys, svcs] = await Promise.all([systemInfo(), Promise.all(conf.services.map(serviceInfo))]);
+    for (const v of svcs) {
+      const down = v.state !== 'active' || (v.health != null && !(v.health.status >= 200 && v.health.status < 400));
+      evaluate('svc:' + v.name, down, `${v.label} is down`, `state=${v.state}${v.health ? `, health=${v.health.status}` : ''}`);
+    }
+    const diskPct = 100 * sys.disk.used / sys.disk.size, memPct = 100 * (1 - sys.mem.available / sys.mem.total);
+    const swapPct = sys.mem.swapTotal ? 100 * (1 - sys.mem.swapFree / sys.mem.swapTotal) : 0;
+    evaluate('disk', diskPct > TH.disk, `Disk ${diskPct.toFixed(0)}% full`, `threshold ${TH.disk}%`);
+    evaluate('mem', memPct > TH.mem, `Memory ${memPct.toFixed(0)}% used`, `threshold ${TH.mem}%`);
+    evaluate('swap', swapPct > TH.swap, `Swap ${swapPct.toFixed(0)}% used`, `threshold ${TH.swap}%`);
+  } catch (e) { console.error('[alert] check failed:', e.message); }
+}
+setTimeout(checkAlerts, 15000).unref(); setInterval(checkAlerts, 30000).unref();
+
+async function doAction(s, action, who, opts = {}) {
+  if (action !== 'backup' && !(s.actions || ['restart']).includes(action)) return { status: 403, body: { error: 'action not allowed' } };
+  if (busy.has(s.name)) return { status: 409, body: { error: 'another action is running for this service' } };
+  busy.add(s.name);
+  try {
+    const ref = action === 'deploy' && opts.ref ? String(opts.ref) : '';
+    if (ref && !TAG_RE.test(ref)) return { status: 400, body: { error: 'invalid version' } };
+    audit(who, `${action} ${s.name}${ref ? ' @' + ref : ''}${opts.rollback ? ' (rollback)' : ''}`);
+    if (action === 'deploy') {
+      if (!s.deployApp) return { status: 400, body: { error: 'no deploy configured' } };
+      vcache.delete(s.deployApp);
+      const from = await runningVersion(s.deployApp);
+      let backup = null;
+      if (s.backup && opts.backup !== false) {
+        const b = await makeBackup(s, 'pre-deploy');
+        if (!b.ok) { addHistory({ app: s.name, kind: opts.rollback ? 'rollback' : 'deploy', ref: ref || 'latest', from, to: from, ok: false, who, note: 'aborted: backup failed: ' + b.error }); return { status: 200, body: { ok: false, output: `Deploy aborted: pre-deploy backup failed (${b.error}). Nothing was changed.` } }; }
+        backup = b.file;
+      }
+      const r = await run(conf.vpsctl || 'vpsctl', ['deploy', s.deployApp, ...(ref ? ['--ref', ref] : [])], { timeout: 600000, env: VPSCTL_ENV() });
+      const out = (r.stdout + r.stderr);
+      vcache.delete(s.deployApp);
+      const to = await runningVersion(s.deployApp);
+      const rolledBack = /AUTO-ROLLBACK: succeeded/.test(out);
+      addHistory({ app: s.name, kind: opts.rollback ? 'rollback' : 'deploy', ref: ref || 'latest', from, to, ok: r.ok, rolledBack, who, backup, output: out.slice(-1500) });
+      if (!r.ok) pushAlert('alert', 'deploy:' + s.name, `Deploy of ${s.label}${ref ? ' ' + ref : ''} failed${rolledBack ? ' and was rolled back automatically' : ''}`, out.slice(-300));
+      return { status: 200, body: { ok: r.ok, output: ((backup ? `Backup before deploy: ${backup}\n` : '') + out).slice(-6000) } };
+    }
+    if (action === 'backup') {
+      const b = await makeBackup(s, 'manual');
+      addHistory({ app: s.name, kind: 'backup', ok: b.ok, who, backup: b.file, note: b.error });
+      return { status: 200, body: { ok: b.ok, output: b.ok ? `Backup saved: ${b.file}${b.offsite === true ? ' (uploaded off-site)' : b.offsite === false ? `\nOff-site upload FAILED: ${b.offsiteError}` : ''}` : `Backup failed: ${b.error}` } };
+    }
+    const r = await run('sudo', ['-n', 'systemctl', action, s.unit], { timeout: 60000 });
+    return { status: 200, body: { ok: r.ok, output: (r.stdout + r.stderr).trim() } };
+  } finally { busy.delete(s.name); }
+}
+
+const doms = require('./domains')({ conf, run, DATA, loadJson, saveJson, audit, byName });
+const jobs = require('./jobs')({ audit });
+const ops = require('./ops')({ conf, run, evaluate, doms, jobs });
+const projects = require('./projects')({ conf, run, jobs });
+
+// Scheduled backups (default: daily) + alert when an app has no recent backup.
+const BK_HOURS = (conf.backups && conf.backups.intervalHours) || 24;
+async function autoBackups() {
+  for (const s of conf.services) {
+    if (!s.backup || s.backup.auto === false) continue;
+    const last = listBackups(s.name)[0]; const age = last ? Date.now() - last.mtime : Infinity;
+    if (age > BK_HOURS * 3600e3 && !busy.has(s.name)) {
+      busy.add(s.name);
+      try {
+        const b = await makeBackup(s, 'auto');
+        addHistory({ app: s.name, kind: 'backup', ok: b.ok, who: 'scheduler', backup: b.file, note: b.error || b.offsiteError });
+        if (!b.ok) pushAlert('alert', 'backupfail:' + s.name, `Scheduled backup of ${s.label || s.name} failed`, b.error);
+        else if (b.offsite === false) pushAlert('alert', 'offsite:' + s.name, `Off-site upload of ${s.label || s.name} backup failed`, b.offsiteError);
+      } finally { busy.delete(s.name); }
+    }
+    const l2 = listBackups(s.name)[0];
+    evaluate('backup:' + s.name, !l2 || Date.now() - l2.mtime > BK_HOURS * 2.5 * 3600e3, `${s.label || s.name} has no recent backup`, `Newest backup is older than ${Math.round(BK_HOURS * 2.5)}h`, 1);
+  }
+}
+setTimeout(autoBackups, 60000).unref(); setInterval(autoBackups, 30 * 60e3).unref();
+
+// ---------- auth ----------
+const sessions = new Map(); // token -> expiry
+const fails = new Map();    // ip -> {n, until}
+const SESSION_MS = 12 * 3600e3;
+const cookie = (req) => Object.fromEntries((req.headers.cookie || '').split(/;\s*/).filter(Boolean).map((c) => { const i = c.indexOf('='); return [c.slice(0, i), c.slice(i + 1)]; }));
+const authed = (req) => { const t = cookie(req).vd; const e = t && sessions.get(t); if (e && e > Date.now()) return t; if (t) sessions.delete(t); return null; };
+const clientIp = (req) => req.headers['cf-connecting-ip'] || req.socket.remoteAddress;
+
+// ---------- http ----------
+const send = (res, status, body, headers = {}) => {
+  const isStr = typeof body === 'string';
+  res.writeHead(status, {
+    'Content-Type': isStr ? 'text/html; charset=utf-8' : 'application/json',
+    'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
+    ...headers,
+  });
+  res.end(isStr ? body : JSON.stringify(body));
+};
+
+// ---------- static frontend (Vite build) ----------
+const DIST = path.join(ROOT, 'web', 'dist');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json', '.map': 'application/json' };
+function serveStatic(p, res) {
+  let rel; try { rel = decodeURIComponent(p); } catch { return send(res, 400, { error: 'bad path' }); }
+  let file = path.normalize(path.join(DIST, rel === '/' ? 'index.html' : rel));
+  if (file !== DIST && !file.startsWith(DIST + path.sep)) return send(res, 403, { error: 'forbidden' });
+  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(DIST, 'index.html'); // SPA fallback
+  if (!fs.existsSync(file)) return send(res, 503, 'Frontend not built. Run: cd web && npm run build');
+  const ext = path.extname(file);
+  const immutable = file.includes(path.sep + 'assets' + path.sep);
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-store',
+    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'",
+  });
+  fs.createReadStream(file).pipe(res);
+}
+
+const readBody = (req) => new Promise((resolve) => {
+  let b = ''; req.on('data', (c) => { b += c; if (b.length > 10000) req.destroy(); });
+  req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve({}); } });
+});
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const p = url.pathname;
+  try {
+    if (req.method === 'GET' && !p.startsWith('/api/')) return serveStatic(p, res);
+
+    if (p === '/api/login' && req.method === 'POST') {
+      const ip = clientIp(req); const f = fails.get(ip) || { n: 0, until: 0 };
+      if (f.until > Date.now()) return send(res, 429, { error: 'Too many attempts. Try again later.' });
+      const { password } = await readBody(req);
+      if (typeof password === 'string' && checkPw(password, conf.passwordHash)) {
+        fails.delete(ip);
+        const t = crypto.randomBytes(32).toString('hex'); sessions.set(t, Date.now() + SESSION_MS);
+        audit(ip, 'login ok');
+        const secure = req.headers['x-forwarded-proto'] === 'https' || req.headers['cf-visitor'] ? '; Secure' : '';
+        return send(res, 200, { ok: true }, { 'Set-Cookie': `vd=${t}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure}` });
+      }
+      f.n++; if (f.n >= 5) { f.until = Date.now() + 15 * 60e3; f.n = 0; } fails.set(ip, f);
+      audit(ip, 'login FAILED');
+      await new Promise((r) => setTimeout(r, 800));
+      return send(res, 401, { error: 'Wrong password' });
+    }
+
+    const tok = authed(req);
+    if (!tok) return send(res, 401, { error: 'unauthorized' });
+
+    if (req.method === 'POST') { // CSRF guard on every state-changing call
+      const o = req.headers.origin;
+      if (req.headers['x-vpsdash'] !== '1' || (o && new URL(o).host !== req.headers.host)) return send(res, 403, { error: 'bad origin' });
+    }
+    if (p === '/api/logout' && req.method === 'POST') { sessions.delete(tok); return send(res, 200, { ok: true }, { 'Set-Cookie': 'vd=; Max-Age=0; Path=/' }); }
+
+    if (p === '/api/state' && req.method === 'GET') {
+      const [system, services] = await Promise.all([systemInfo(), Promise.all(conf.services.map(serviceInfo))]);
+      return send(res, 200, { system, services, links: conf.links || [] });
+    }
+    let m;
+    if ((m = p.match(/^\/api\/services\/([\w.-]+)\/logs$/)) && req.method === 'GET') {
+      const s = byName(m[1]); if (!s) return send(res, 404, { error: 'unknown service' });
+      const n = Math.min(Math.max(parseInt(url.searchParams.get('n') || '100', 10) || 100, 10), 500);
+      const r = await run('sudo', ['-n', 'journalctl', '-u', s.unit, '-n', String(n), '--no-pager', '-o', 'short-iso']);
+      return send(res, 200, { output: r.stdout || r.stderr });
+    }
+    if ((m = p.match(/^\/api\/services\/([\w.-]+)\/history$/)) && req.method === 'GET') {
+      const s = byName(m[1]); if (!s) return send(res, 404, { error: 'unknown service' });
+      return send(res, 200, { history: history.filter((h) => h.app === s.name).slice(-40).reverse() });
+    }
+    if ((m = p.match(/^\/api\/services\/([\w.-]+)\/check$/)) && req.method === 'GET') {
+      const s = byName(m[1]); if (!s || !s.deployApp) return send(res, 404, { error: 'unknown service' });
+      const r = await run(conf.vpsctl || 'vpsctl', ['check', s.deployApp], { timeout: 30000, env: VPSCTL_ENV() });
+      const o = Object.fromEntries(r.stdout.trim().split('\t').map((kv) => kv.split('=')));
+      return send(res, 200, { branch: o.branch || '', ahead: +o.ahead || 0, behind: +o.behind || 0, dirty: +o.dirty || 0, backup: !!s.backup });
+    }
+    if ((m = p.match(/^\/api\/services\/([\w.-]+)\/backups$/)) && req.method === 'GET') {
+      const s = byName(m[1]); if (!s) return send(res, 404, { error: 'unknown service' });
+      return send(res, 200, { backups: s.backup ? listBackups(s.name) : [], config: s.backup || null, offsite: off.info(), intervalHours: BK_HOURS });
+    }
+    if ((m = p.match(/^\/api\/services\/([\w.-]+)\/backup-config$/)) && req.method === 'POST') {
+      const s = byName(m[1]); if (!s) return send(res, 404, { error: 'unknown service' });
+      const err = saveBackupConfig(s, await readBody(req)); audit(clientIp(req), `backup-config ${s.name}`);
+      return err ? send(res, 400, { error: err }) : send(res, 200, { ok: true });
+    }
+    if ((m = p.match(/^\/api\/services\/([\w.-]+)\/restore$/)) && req.method === 'POST') {
+      const s = byName(m[1]); if (!s) return send(res, 404, { error: 'unknown service' });
+      const b = await readBody(req); const r = await restoreBackup(s, String(b.file || ''), clientIp(req)); return send(res, r.status, r.body);
+    }
+    if (p === '/api/offsite/test' && req.method === 'POST') {
+      if (!off.enabled()) return send(res, 200, { ok: false, error: 'Off-site storage is not configured (see config.json → offsite)' });
+      return send(res, 200, await off.test());
+    }
+    if ((m = p.match(/^\/api\/services\/([\w.-]+)\/backups\/([\w.-]+\.gz)$/)) && req.method === 'GET') {
+      const s = byName(m[1]); const f = m[2];
+      if (!s || !s.backup || !f.startsWith(s.name + '-') || f.includes('..')) return send(res, 404, { error: 'not found' });
+      const fp = path.join(BACKUPS, s.name, f);
+      if (!fs.existsSync(fp)) return send(res, 404, { error: 'not found' });
+      res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Length': fs.statSync(fp).size, 'Content-Disposition': `attachment; filename="${f}"`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      return fs.createReadStream(fp).pipe(res);
+    }
+    if (p === '/api/alerts' && req.method === 'GET') {
+      return send(res, 200, { events: alertLog.slice(-30).reverse(), active: [...alertState].filter(([, v]) => v.firing).map(([k]) => k), channels: channels() });
+    }
+    if ((m = p.match(/^\/api\/services\/([\w.-]+)\/versions$/)) && req.method === 'GET') {
+      const s = byName(m[1]); if (!s) return send(res, 404, { error: 'unknown service' });
+      const v = await getVersions(s);
+      return v ? send(res, 200, v) : send(res, 404, { error: 'no versions available' });
+    }
+    if ((m = p.match(/^\/api\/services\/([\w.-]+)\/(restart|start|stop|deploy|backup)$/)) && req.method === 'POST') {
+      const s = byName(m[1]); if (!s) return send(res, 404, { error: 'unknown service' });
+      const body = await readBody(req);
+      const r = await doAction(s, m[2], clientIp(req), { ref: body.ref, backup: body.backup, rollback: body.rollback === true });
+      return send(res, r.status, r.body);
+    }
+    if ((m = p.match(/^\/api\/services\/([\w.-]+)\/domains$/)) && req.method === 'GET') {
+      if (!byName(m[1])) return send(res, 404, { error: 'unknown service' });
+      return send(res, 200, await doms.forService(m[1]));
+    }
+    if (p === '/api/domains' && req.method === 'POST') {
+      const b = await readBody(req); const r = await doms.addPrimary(b, clientIp(req)); return send(res, r.status, r.body);
+    }
+    if (p === '/api/domains/alias' && req.method === 'POST') {
+      const b = await readBody(req); const r = await doms.addAlias(b, clientIp(req)); return send(res, r.status, r.body);
+    }
+    if ((m = p.match(/^\/api\/domains\/(\w+)\/(update|delete|cert)$/)) && req.method === 'POST') {
+      const b = await readBody(req);
+      const r = m[2] === 'update' ? await doms.update(m[1], b, clientIp(req)) : m[2] === 'delete' ? await doms.remove(m[1], clientIp(req)) : await doms.issueCert(m[1], clientIp(req));
+      return send(res, r.status, r.body);
+    }
+    // ----- domains overview, certs, security, firewall -----
+    if (p === '/api/domains-overview' && req.method === 'GET') return send(res, 200, await ops.domainsOverview());
+    if (p === '/api/certs/renew' && req.method === 'POST') { const b = await readBody(req); return send(res, 200, { ok: true, job: ops.renew(b.dryRun === true, clientIp(req)).id }); }
+    if (p === '/api/firewall' && req.method === 'GET') return send(res, 200, await ops.firewall());
+    if (p === '/api/security' && req.method === 'GET') return send(res, 200, await ops.security(url.searchParams.get('fresh') === '1'));
+    if (p === '/api/system/updates' && req.method === 'POST') {
+      const b = await readBody(req); if (!['refresh', 'security', 'all'].includes(b.mode)) return send(res, 400, { error: 'bad mode' });
+      return send(res, 200, { ok: true, job: ops.updates(b.mode, clientIp(req)).id });
+    }
+    // ----- jobs -----
+    if (p === '/api/jobs' && req.method === 'GET') return send(res, 200, { jobs: jobs.list() });
+    if ((m = p.match(/^\/api\/jobs\/(\w+)$/)) && req.method === 'GET') { const j = jobs.get(m[1]); return j ? send(res, 200, j) : send(res, 404, { error: 'unknown job' }); }
+    // ----- projects -----
+    if (p === '/api/projects' && req.method === 'GET') return send(res, 200, { ...(await projects.list()), gh: await projects.ghStatus() });
+    if (p === '/api/projects/clone' && req.method === 'POST') { const r = projects.clone(await readBody(req), clientIp(req)); return send(res, r.status, r.body); }
+    if ((m = p.match(/^\/api\/projects\/([\w.-]+)\/(setup|pull|delete)$/)) && req.method === 'POST') {
+      const b = await readBody(req);
+      const r = m[2] === 'setup' ? projects.setup(m[1], b, clientIp(req)) : m[2] === 'pull' ? projects.pull(m[1], clientIp(req)) : await projects.remove(m[1], b.confirm, clientIp(req));
+      if (m[2] === 'delete') audit(clientIp(req), `project delete ${m[1]}`);
+      return send(res, r.status, r.body);
+    }
+    // ----- terminal helpers -----
+    if (p === '/api/terminal/dirs' && req.method === 'GET') return send(res, 200, { dirs: projects.termDirs(), sessions: await term.sessions() });
+    if (p === '/api/terminal/kill' && req.method === 'POST') { const b = await readBody(req); return send(res, 200, { ok: await term.kill(String(b.dir || '')) }); }
+    send(res, 404, { error: 'not found' });
+  } catch (e) { console.error(e); send(res, 500, { error: 'server error' }); }
+});
+const term = require('./terminal')({ server, isAuthed: authed, run, audit, clientIp });
+server.listen(conf.port || 4100, conf.host || '127.0.0.1', () => console.log(`vpsdash on ${conf.host || '127.0.0.1'}:${conf.port || 4100}`));

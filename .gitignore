@@ -1,0 +1,13 @@
+# secrets & machine-specific state
+config.json
+.initial-password
+.tunnel-url
+data/
+# legacy frontend, superseded by web/
+public.old/
+# build output & deps
+node_modules/
+web/dist/
+*.log
+*.tmp
+__pycache__/
