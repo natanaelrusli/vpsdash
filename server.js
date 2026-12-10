@@ -549,6 +549,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { monitors, interval: 60, totals: { up: c.filter((m) => m.ok).length, down: c.filter((m) => !m.ok).length, pending: monitors.length - c.length, h24: avg('h24'), d7: avg('d7'), d30: avg('d30'), incidents24h: c.reduce((a, m) => a + m.incidents24h, 0) } });
     }
     if (p === '/api/bandwidth' && req.method === 'GET') return send(res, 200, bw.overview(url.searchParams.get('range') || '24h', url.searchParams.get('iface') || 'all'));
+    if (p === '/api/bandwidth/quota' && req.method === 'POST') {
+      const err = bw.setQuota(await readBody(req)); if (err) return send(res, 400, { error: err });
+      const tmp = CONF_PATH + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(conf, null, 2), { mode: 0o600 }); fs.renameSync(tmp, CONF_PATH);
+      audit(clientIp(req), 'bandwidth quota updated'); return send(res, 200, { ok: true });
+    }
     if (p === '/api/certs/renew' && req.method === 'POST') { const b = await readBody(req); return send(res, 200, { ok: true, job: ops.renew(b.dryRun === true, clientIp(req)).id }); }
     if (p === '/api/firewall' && req.method === 'GET') return send(res, 200, await ops.firewall());
     if (p === '/api/security' && req.method === 'GET') return send(res, 200, await ops.security(url.searchParams.get('fresh') === '1'));

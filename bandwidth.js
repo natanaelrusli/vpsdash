@@ -6,7 +6,7 @@ const MIN = 60e3, HOUR = 36e5;
 const SKIP = /^(lo|veth|docker|br-|virbr|cni|flannel|cali)/;
 
 module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
-  const cfg = conf.bandwidth || {};
+  const cfgv = () => conf.bandwidth || {};
   let db = loadJson('bandwidth.json', { mins: [], hours: [] }); // bucket: { t, i: { iface: [rxBytes, txBytes, rxPeakBps, txPeakBps] } }
   let last = null, cur = null, live = {}, totals = {};
 
@@ -64,12 +64,13 @@ module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
   const monthStart = () => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1).getTime(); };
   const dayStart = () => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
   function quota() {
-    if (!cfg.quotaGB) return null;
+    const cfg = cfgv();
+    if (!cfg.quotaGB) { if (evaluate) evaluate('bw:quota', false, 'Bandwidth quota', '', 1); return null; }
     const u = usageSince(monthStart()); const count = cfg.quotaCount || 'out';
     const used = count === 'both' ? u.rx + u.tx : count === 'in' ? u.rx : u.tx; const lim = cfg.quotaGB * 1e9;
     const pct = +(100 * used / lim).toFixed(1);
     if (evaluate) evaluate('bw:quota', pct >= (cfg.alertPct || 90), `Bandwidth: ${pct}% of the monthly ${cfg.quotaGB} GB quota used`, `counting ${count}bound traffic`, 1);
-    return { gb: cfg.quotaGB, count, used, pct };
+    return { gb: cfg.quotaGB, count, used, pct, alertPct: cfg.alertPct || 90 };
   }
   const RANGES = { '1h': [HOUR, 'mins'], '6h': [6 * HOUR, 'mins'], '24h': [24 * HOUR, 'mins'], '7d': [7 * 24 * HOUR, 'hours'], '30d': [30 * 24 * HOUR, 'hours'] };
 
@@ -109,5 +110,14 @@ module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
       quota: quota(),
     };
   }
-  return { overview };
+  // Set (or clear, with gb = 0/null) the monthly quota. Caller persists conf.
+  function setQuota({ gb, count, alertPct }) {
+    if (!gb) { if (conf.bandwidth) { delete conf.bandwidth.quotaGB; delete conf.bandwidth.quotaCount; delete conf.bandwidth.alertPct; } return null; }
+    const g = Number(gb); if (!(g > 0 && g <= 1e6)) return 'Quota must be a positive number of GB';
+    if (!['out', 'in', 'both'].includes(count)) return 'Count must be out, in or both';
+    const a = alertPct == null || alertPct === '' ? 90 : Number(alertPct); if (!(a >= 1 && a <= 100)) return 'Alert threshold must be 1-100%';
+    conf.bandwidth = { ...(conf.bandwidth || {}), quotaGB: g, quotaCount: count, alertPct: a };
+    return null;
+  }
+  return { overview, setQuota };
 };

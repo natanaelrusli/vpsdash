@@ -1,11 +1,15 @@
 import { useState } from 'react'
+import { toast } from 'sonner'
 import { ArrowDown, ArrowUp, Table2 } from 'lucide-react'
+import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { TimeChart } from '@/components/viz/time-chart'
 import { usePoll } from '@/hooks/use-poll'
+import { api } from '@/lib/api'
 import { fmtB } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
@@ -15,7 +19,7 @@ interface Data {
   bytes: { rx: number; tx: number }; avg: { rx: number; tx: number } | null; peak: { rx: number; tx: number }
   usage: { today: { rx: number; tx: number }; month: { rx: number; tx: number }; d30: { rx: number; tx: number } }
   sinceBoot: Record<string, { rx: number; tx: number }>
-  quota: { gb: number; count: string; used: number; pct: number } | null
+  quota: { gb: number; count: string; used: number; pct: number; alertPct: number } | null
 }
 type Unit = 'bits' | 'bytes'
 
@@ -30,11 +34,46 @@ function Stat({ label, children, sub }: { label: string; children: React.ReactNo
 }
 const Dir = ({ d, className }: { d: 'in' | 'out'; className?: string }) => (d === 'in' ? <ArrowDown className={cn('inline size-4', className)} style={{ color: 'var(--viz-1)' }} /> : <ArrowUp className={cn('inline size-4', className)} style={{ color: 'var(--viz-2)' }} />)
 
+function QuotaCard({ q, reload }: { q: Data['quota']; reload: () => void }) {
+  const [edit, setEdit] = useState(false)
+  const [gb, setGb] = useState(''); const [count, setCount] = useState('out'); const [alertPct, setAlertPct] = useState('90'); const [busy, setBusy] = useState(false)
+  const start = () => { setGb(q ? String(q.gb) : ''); setCount(q?.count ?? 'out'); setAlertPct(String(q?.alertPct ?? 90)); setEdit(true) }
+  async function save(clear = false) {
+    setBusy(true)
+    const { data } = await api<{ ok?: boolean; error?: string }>('/api/bandwidth/quota', { method: 'POST', body: JSON.stringify(clear ? { gb: 0 } : { gb, count, alertPct }) })
+    setBusy(false)
+    if (data.ok) { toast.success(clear ? 'Quota removed' : 'Quota saved'); setEdit(false); reload() } else toast.error(data.error || 'Could not save')
+  }
+  return (
+    <Card className="gap-3 px-5 py-4">
+      <div className="flex items-center gap-2"><h2 className="text-[15px] font-semibold">Monthly transfer quota</h2>{q && !edit && <Button size="xs" variant="ghost" className="ml-auto" onClick={start}>Edit</Button>}</div>
+      {edit || !q ? (
+        <div className="space-y-3">
+          {!q && !edit && <p className="text-sm text-muted-foreground">Does your VPS plan include a monthly transfer cap? Set it to track usage against it and get an alert before you hit it.</p>}
+          {(edit || !q) && edit ? (<>
+            <div className="grid gap-2 sm:grid-cols-3">
+              <label className="space-y-1 text-xs text-muted-foreground">Monthly limit (GB)<Input autoFocus inputMode="decimal" placeholder="e.g. 2000" value={gb} onChange={(e) => setGb(e.target.value.replace(/[^\d.]/g, ''))} className="font-mono text-foreground" /></label>
+              <label className="space-y-1 text-xs text-muted-foreground">Counts<select className="h-8 w-full rounded-lg border bg-background px-2 text-sm text-foreground" value={count} onChange={(e) => setCount(e.target.value)}><option value="out">Outbound only</option><option value="in">Inbound only</option><option value="both">In + out</option></select></label>
+              <label className="space-y-1 text-xs text-muted-foreground">Alert at (%)<Input inputMode="numeric" value={alertPct} onChange={(e) => setAlertPct(e.target.value.replace(/\D/g, ''))} className="font-mono text-foreground" /></label>
+            </div>
+            <div className="flex gap-2"><Button size="sm" disabled={!gb || busy} onClick={() => save()}>Save</Button><Button size="sm" variant="ghost" onClick={() => setEdit(false)}>Cancel</Button>{q && <Button size="sm" variant="ghost" className="ml-auto text-red-500" disabled={busy} onClick={() => save(true)}>Remove quota</Button>}</div>
+            <p className="text-xs text-muted-foreground">Check your provider’s terms: many count only outbound traffic. The month starts on the 1st and usage is counted from when the dashboard started recording.</p>
+          </>) : <Button size="sm" variant="outline" className="self-start" onClick={start}>Set a quota</Button>}
+        </div>
+      ) : (<>
+        <div className="flex items-baseline justify-between"><span className="text-2xl font-semibold tabular-nums">{q.pct}%</span><span className="text-sm text-muted-foreground tabular-nums">{fmtB(q.used)} of {q.gb} GB · counting {q.count === 'both' ? 'in + out' : q.count + 'bound'}</span></div>
+        <div className="h-2 overflow-hidden rounded-full bg-muted"><div className={cn('h-full rounded-full', q.pct >= q.alertPct ? 'bg-red-500' : q.pct >= q.alertPct - 15 ? 'bg-amber-500' : 'bg-primary')} style={{ width: `${Math.min(100, q.pct)}%` }} /></div>
+        <p className="text-xs text-muted-foreground">An alert fires at {q.alertPct}%.</p>
+      </>)}
+    </Card>
+  )
+}
+
 export default function Bandwidth() {
   const [range, setRange] = useState('24h'); const [iface, setIface] = useState('all'); const [table, setTable] = useState(false)
   const [unit, setUnit] = useState<Unit>(() => { try { return localStorage.getItem('vd-bw-unit') === 'bytes' ? 'bytes' : 'bits' } catch { return 'bits' } })
   const changeUnit = (u: Unit) => { setUnit(u); try { localStorage.setItem('vd-bw-unit', u) } catch { /* ignore */ } }
-  const { data: d } = usePoll<Data>(`/api/bandwidth?range=${range}&iface=${iface}`, 5000)
+  const { data: d, reload } = usePoll<Data>(`/api/bandwidth?range=${range}&iface=${iface}`, 5000)
   const f = rate(unit)
   const timeFmt = (t: number) => (range === '7d' || range === '30d' ? new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric' }) : new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
   const rows = d?.series ?? []
@@ -102,14 +141,7 @@ export default function Bandwidth() {
             </table>
             <p className="text-xs text-muted-foreground">Today / month / 30 days are counted from when the dashboard started recording.</p>
           </Card>
-          <Card className="gap-3 px-5 py-4">
-            <h2 className="text-[15px] font-semibold">Monthly transfer quota</h2>
-            {d.quota ? (<>
-              <div className="flex items-baseline justify-between"><span className="text-2xl font-semibold tabular-nums">{d.quota.pct}%</span><span className="text-sm text-muted-foreground tabular-nums">{fmtB(d.quota.used)} of {d.quota.gb} GB · counting {d.quota.count}bound</span></div>
-              <div className="h-2 overflow-hidden rounded-full bg-muted"><div className={cn('h-full rounded-full', d.quota.pct >= 90 ? 'bg-red-500' : d.quota.pct >= 75 ? 'bg-amber-500' : 'bg-primary')} style={{ width: `${Math.min(100, d.quota.pct)}%` }} /></div>
-              <p className="text-xs text-muted-foreground">An alert fires at 90%.</p>
-            </>) : <p className="text-sm text-muted-foreground">Does your VPS plan include a transfer cap? Add <code className="rounded bg-muted px-1 font-mono text-xs">"bandwidth": {'{'} "quotaGB": 2000, "quotaCount": "out" {'}'}</code> to config.json (<span className="font-mono">out</span>, <span className="font-mono">in</span> or <span className="font-mono">both</span>) to track usage against it and get an alert at 90%.</p>}
-          </Card>
+          <QuotaCard q={d.quota} reload={reload} />
         </div>
       )}
     </section>
