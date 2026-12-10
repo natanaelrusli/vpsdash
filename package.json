@@ -1,10 +1,12 @@
 {
   "name": "vpsdash",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "description": "Kuro — small web console for monitoring and managing a single VPS",
   "license": "UNLICENSED",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "node server.js",
     "build": "cd web && npm ci && npm run build",
