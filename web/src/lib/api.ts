@@ -17,7 +17,8 @@ export interface SystemInfo {
   top: { pid: number; name: string; cpu: number; rss: number }[]
   history: { cpu: number[]; mem: number[]; load: number[] }
 }
-export interface DashState { system: SystemInfo; services: Service[]; links: { label: string; url: string }[]; activeJobs?: number }
+export interface VersionInfo { version: string; tag: string | null; ahead: number; sha: string | null; date: string | null; branch: string | null; dirty: boolean }
+export interface DashState { system: SystemInfo; services: Service[]; links: { label: string; url: string }[]; activeJobs?: number; version?: VersionInfo }
 
 export class AuthError extends Error {}
 

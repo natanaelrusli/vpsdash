@@ -13,6 +13,20 @@ const ROOT = __dirname;
 const CONF_PATH = process.env.VPSDASH_CONF || path.join(ROOT, 'config.json');
 const conf = JSON.parse(fs.readFileSync(CONF_PATH, 'utf8'));
 
+
+// ---------- version ----------
+// Semver from package.json; git describe adds "commits since tag" and the short sha when running from a checkout.
+const VERSION = (() => {
+  let version = '0.0.0'; try { version = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version; } catch {}
+  const info = { version, tag: null, ahead: 0, sha: null, date: null, branch: null, dirty: false };
+  const g = (...a) => { try { return require('child_process').execFileSync('git', ['-C', ROOT, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return null; } };
+  info.sha = g('rev-parse', '--short', 'HEAD'); if (!info.sha) return info;
+  const d = g('describe', '--tags', '--match', 'v[0-9]*', '--long'); const m = d && d.match(/^(v.+)-(\d+)-g[0-9a-f]+$/);
+  if (m) { info.tag = m[1]; info.ahead = +m[2]; }
+  info.date = g('log', '-1', '--format=%cI'); info.branch = g('branch', '--show-current'); info.dirty = !!g('status', '--porcelain');
+  return info;
+})();
+
 // ---------- password handling ----------
 function hashPw(pw, salt = crypto.randomBytes(16).toString('hex')) {
   return salt + ':' + crypto.scryptSync(pw, salt, 32).toString('hex');
@@ -505,7 +519,7 @@ const server = http.createServer(async (req, res) => {
 
     if (p === '/api/state' && req.method === 'GET') {
       const [system, services] = await Promise.all([systemInfo(), Promise.all(conf.services.map(serviceInfo))]);
-      return send(res, 200, { system, services, links: conf.links || [], activeJobs: activity.runningCount() });
+      return send(res, 200, { system, services, links: conf.links || [], activeJobs: activity.runningCount(), version: VERSION });
     }
     let m;
     if ((m = p.match(/^\/api\/services\/([\w.-]+)\/logs$/)) && req.method === 'GET') {

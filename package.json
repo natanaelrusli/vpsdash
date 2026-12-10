@@ -1,0 +1,15 @@
+{
+  "name": "vpsdash",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Kuro — small web console for monitoring and managing a single VPS",
+  "license": "UNLICENSED",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node server.js",
+    "build": "cd web && npm ci && npm run build",
+    "release:patch": "node scripts/release.js patch",
+    "release:minor": "node scripts/release.js minor",
+    "release:major": "node scripts/release.js major"
+  }
+}

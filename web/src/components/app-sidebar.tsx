@@ -4,6 +4,7 @@ import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupConte
 import { isDown } from '@/components/status-banner'
 import { useDashboard } from '@/hooks/use-dashboard'
 import { fmtT } from '@/lib/format'
+import { VersionBadge } from '@/components/version-badge'
 
 type NavItem = { to: string; title: string; icon: typeof Server }
 const MONITOR: NavItem[] = [
@@ -78,6 +79,7 @@ export function AppSidebar({ onSignOut }: { onSignOut: () => void }) {
         </SidebarGroup>
       </SidebarContent>
       <SidebarFooter>
+        <VersionBadge v={data?.version} />
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton tooltip="Sign out" onClick={onSignOut}><LogOut /><span>Sign out</span></SidebarMenuButton>

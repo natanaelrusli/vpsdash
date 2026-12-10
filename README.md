@@ -14,3 +14,13 @@ node server.js            # listens on 127.0.0.1:4100; put nginx/HTTPS in front
 Needs Node 22+, passwordless `sudo` for systemctl/nginx/certbot/ufw reads, `python3` + `tmux` for the terminal.
 The reverse proxy must forward websocket upgrades (`Upgrade`/`Connection` headers) for `/api/terminal`.
 Runtime state lives in `data/` (gitignored).
+
+## Versions & releases
+The app version lives in `package.json` (semver) and is shown at the bottom of the sidebar, e.g. `v0.1.0`
+(`v0.1.0+3 · abc1234` when running 3 commits past the tag, `*` for uncommitted edits; hover for details).
+
+```bash
+npm run release:patch   # or release:minor / release:major / node scripts/release.js 1.2.3 [--push] [--dry-run]
+```
+This bumps `package.json` + `web/package.json`, commits "Release vX.Y.Z" and creates an annotated tag.
+Push with `git push origin main && git push origin vX.Y.Z` (or pass `--push`), then rebuild the UI and restart the service.
