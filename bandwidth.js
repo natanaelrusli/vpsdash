@@ -7,7 +7,9 @@ const SKIP = /^(lo|veth|docker|br-|virbr|cni|flannel|cali)/;
 
 module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
   const cfgv = () => conf.bandwidth || {};
-  let db = loadJson('bandwidth.json', { mins: [], hours: [] }); // bucket: { t, i: { iface: [rxBytes, txBytes, rxPeakBps, txPeakBps] } }
+  let db = loadJson('bandwidth.json', { mins: [], hours: [] });
+  const dayOf = (t) => { const d = new Date(t); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
+  if (!db.days) { db.days = []; for (const h of db.hours) { const t = dayOf(h.t); let d = db.days[db.days.length - 1]; if (!d || d.t !== t) { d = { t, i: {} }; db.days.push(d); } mergeInto(d.i, h.i); } } // bucket: { t, i: { iface: [rxBytes, txBytes, rxPeakBps, txPeakBps] } }
   let last = null, cur = null, live = {}, totals = {};
 
   function read() {
@@ -20,7 +22,7 @@ module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
     }
     return out;
   }
-  const mergeInto = (dst, src) => { for (const [k, v] of Object.entries(src)) { const d = (dst[k] ||= [0, 0, 0, 0]); d[0] += v[0]; d[1] += v[1]; d[2] = Math.max(d[2], v[2]); d[3] = Math.max(d[3], v[3]); } };
+  function mergeInto(dst, src) { for (const [k, v] of Object.entries(src)) { const d = (dst[k] ||= [0, 0, 0, 0]); d[0] += v[0]; d[1] += v[1]; d[2] = Math.max(d[2], v[2]); d[3] = Math.max(d[3], v[3]); } }
 
   function flush(b) {
     db.mins.push(b); if (db.mins.length > 2880) db.mins.shift();
@@ -28,6 +30,9 @@ module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
     let h = db.hours[db.hours.length - 1];
     if (!h || h.t !== ht) { h = { t: ht, i: {} }; db.hours.push(h); if (db.hours.length > 2160) db.hours.shift(); }
     mergeInto(h.i, b.i);
+    const dt = dayOf(b.t); let dd = db.days[db.days.length - 1];
+    if (!dd || dd.t !== dt) { dd = { t: dt, i: {} }; db.days.push(dd); if (db.days.length > 800) db.days.shift(); }
+    mergeInto(dd.i, b.i);
     saveJson('bandwidth.json', db);
     quota();
   }
@@ -61,16 +66,35 @@ module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
     if (cur) { const [r, t] = pick(cur, iface); rx += r; tx += t; } // minute not yet merged into an hour
     return { rx, tx };
   }
+  // usage since `from` (a local-midnight timestamp) using daily buckets — works for cycles longer than the 90 days of hourly data
+  function usageDaily(from, iface = 'all') {
+    let rx = 0, tx = 0;
+    for (const d of db.days) if (d.t >= from) { const [r, t] = pick(d, iface); rx += r; tx += t; }
+    if (cur && dayOf(cur.t) >= from) { const [r, t] = pick(cur, iface); rx += r; tx += t; }
+    return { rx, tx };
+  }
+  // The billing cycle containing `now`: monthly resets on `day` of each month, yearly on `month`/`day` each year.
+  function cycleBounds(c, now = new Date()) {
+    const day = Math.min(Math.max(parseInt(c.cycleDay, 10) || 1, 1), 31), mon = Math.min(Math.max(parseInt(c.cycleMonth, 10) || 1, 1), 12) - 1;
+    const at = (y, m) => new Date(y, m, Math.min(day, new Date(y, m + 1, 0).getDate())); // clamp e.g. 31 -> 30/28
+    if (c.quotaCycle === 'yearly') {
+      let start = at(now.getFullYear(), mon); if (start > now) start = at(now.getFullYear() - 1, mon);
+      return { start: start.getTime(), end: at(start.getFullYear() + 1, mon).getTime() };
+    }
+    let start = at(now.getFullYear(), now.getMonth()); if (start > now) start = at(now.getFullYear(), now.getMonth() - 1);
+    return { start: start.getTime(), end: at(start.getFullYear(), start.getMonth() + 1).getTime() };
+  }
   const monthStart = () => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1).getTime(); };
   const dayStart = () => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
   function quota() {
     const cfg = cfgv();
     if (!cfg.quotaGB) { if (evaluate) evaluate('bw:quota', false, 'Bandwidth quota', '', 1); return null; }
-    const u = usageSince(monthStart()); const count = cfg.quotaCount || 'out';
+    const cb = cycleBounds(cfg); const u = usageDaily(cb.start); const count = cfg.quotaCount || 'out';
     const used = count === 'both' ? u.rx + u.tx : count === 'in' ? u.rx : u.tx; const lim = cfg.quotaGB * 1e9;
     const pct = +(100 * used / lim).toFixed(1);
-    if (evaluate) evaluate('bw:quota', pct >= (cfg.alertPct || 90), `Bandwidth: ${pct}% of the monthly ${cfg.quotaGB} GB quota used`, `counting ${count}bound traffic`, 1);
-    return { gb: cfg.quotaGB, count, used, pct, alertPct: cfg.alertPct || 90 };
+    const cycle = cfg.quotaCycle === 'yearly' ? 'yearly' : 'monthly';
+    if (evaluate) evaluate('bw:quota', pct >= (cfg.alertPct || 90), `Bandwidth: ${pct}% of the ${cycle} ${cfg.quotaGB} GB quota used`, `counting ${count}bound traffic; cycle resets ${new Date(cb.end).toLocaleDateString()}`, 1);
+    return { gb: cfg.quotaGB, count, used, pct, alertPct: cfg.alertPct || 90, cycle, day: cfg.cycleDay || 1, month: cfg.cycleMonth || 1, cycleStart: cb.start, cycleEnd: cb.end, since: db.days[0] ? db.days[0].t : null };
   }
   const RANGES = { '1h': [HOUR, 'mins'], '6h': [6 * HOUR, 'mins'], '24h': [24 * HOUR, 'mins'], '7d': [7 * 24 * HOUR, 'hours'], '30d': [30 * 24 * HOUR, 'hours'] };
 
@@ -111,12 +135,15 @@ module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
     };
   }
   // Set (or clear, with gb = 0/null) the monthly quota. Caller persists conf.
-  function setQuota({ gb, count, alertPct }) {
-    if (!gb) { if (conf.bandwidth) { delete conf.bandwidth.quotaGB; delete conf.bandwidth.quotaCount; delete conf.bandwidth.alertPct; } return null; }
+  function setQuota({ gb, count, alertPct, cycle, day, month }) {
+    if (!gb) { if (conf.bandwidth) for (const k of ['quotaGB', 'quotaCount', 'alertPct', 'quotaCycle', 'cycleDay', 'cycleMonth']) delete conf.bandwidth[k]; return null; }
     const g = Number(gb); if (!(g > 0 && g <= 1e6)) return 'Quota must be a positive number of GB';
     if (!['out', 'in', 'both'].includes(count)) return 'Count must be out, in or both';
     const a = alertPct == null || alertPct === '' ? 90 : Number(alertPct); if (!(a >= 1 && a <= 100)) return 'Alert threshold must be 1-100%';
-    conf.bandwidth = { ...(conf.bandwidth || {}), quotaGB: g, quotaCount: count, alertPct: a };
+    const cy = cycle || 'monthly'; if (!['monthly', 'yearly'].includes(cy)) return 'Cycle must be monthly or yearly';
+    const d = day == null || day === '' ? 1 : Number(day); if (!Number.isInteger(d) || d < 1 || d > 31) return 'Reset day must be 1-31';
+    const m = month == null || month === '' ? 1 : Number(month); if (!Number.isInteger(m) || m < 1 || m > 12) return 'Reset month must be 1-12';
+    conf.bandwidth = { ...(conf.bandwidth || {}), quotaGB: g, quotaCount: count, alertPct: a, quotaCycle: cy, cycleDay: d, cycleMonth: m };
     return null;
   }
   return { overview, setQuota };

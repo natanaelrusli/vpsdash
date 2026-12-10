@@ -1,24 +1,25 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { BellRing, CheckCircle2, TriangleAlert } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { api } from '@/lib/api'
+import { NotificationsCard, type NotifyConfig } from '@/components/notifications-card'
 
 interface Ev { id: string; ts: number; level: 'alert' | 'ok' | 'info'; title: string; detail?: string }
-interface Alerts { events: Ev[]; active: string[]; channels: { telegram: boolean; webhook: boolean } }
+interface Alerts { events: Ev[]; active: string[]; channels: { telegram: boolean; webhook: boolean }; config?: NotifyConfig }
 
 export function AlertsCard({ limit, action }: { limit?: number; action?: ReactNode } = {}) {
   const [a, setA] = useState<Alerts | null>(null)
-  useEffect(() => {
-    const load = () => api<Alerts>('/api/alerts').then(({ data }) => setA(data)).catch(() => {})
-    load(); const t = setInterval(load, 15000); return () => clearInterval(t)
-  }, [])
+  const load = useCallback(() => api<Alerts>('/api/alerts').then(({ data }) => setA(data)).catch(() => {}), [])
+  useEffect(() => { load(); const t = setInterval(load, 15000); return () => clearInterval(t) }, [load])
   if (!a) return null
   const pushOn = a.channels.telegram || a.channels.webhook
   return (
+    <>
+    {!limit && <div className="mb-8"><NotificationsCard config={a.config} reload={load} /></div>}
     <section className={limit ? 'mt-8' : undefined}>
       <div className="mb-3 flex flex-wrap items-center gap-3">
         <h2 className="text-[15px] font-semibold">Alerts <span className="text-[13px] font-medium text-muted-foreground">{a.active.length ? `${a.active.length} active` : 'none active'}</span></h2>
-        {action}<span className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground"><BellRing className="size-3.5" />{pushOn ? `Notifying via ${[a.channels.telegram && 'Telegram', a.channels.webhook && 'webhook'].filter(Boolean).join(' + ')}` : 'In-app only — add Telegram or a webhook in config.json to get pushed'}</span>
+        {action}<span className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground"><BellRing className="size-3.5" />{pushOn ? `Notifying via ${[a.channels.telegram && 'Telegram', a.channels.webhook && 'webhook'].filter(Boolean).join(' + ')}` : 'In-app only — connect Telegram or a webhook above to get pushed'}</span>
       </div>
       <Card className="gap-0 py-1">
         {!a.events.length && <div className="px-5 py-4 text-sm text-muted-foreground">No alerts so far. Kuro checks services, disk, memory and swap every 30 seconds.</div>}
@@ -31,5 +32,6 @@ export function AlertsCard({ limit, action }: { limit?: number; action?: ReactNo
         ))}
       </Card>
     </section>
+    </>
   )
 }

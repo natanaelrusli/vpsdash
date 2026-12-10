@@ -283,15 +283,52 @@ function saveBackupConfig(s, b) {
 }
 
 // Alerts: in-app feed always; optional Telegram / webhook in config.json -> "alerts".
-const acfg = conf.alerts || {};
-const TH = { disk: 85, mem: 90, swap: 80, downChecks: 2, ...(acfg.thresholds || {}) };
-const channels = () => ({ telegram: !!(acfg.telegram && acfg.telegram.botToken && acfg.telegram.chatId), webhook: !!acfg.webhookUrl });
-async function notify(text) {
+const acfg = () => (conf.alerts ||= {});
+const TH = { disk: 85, mem: 90, swap: 80, downChecks: 2, ...(acfg().thresholds || {}) };
+const channels = () => ({ telegram: !!(acfg().telegram && acfg().telegram.botToken && acfg().telegram.chatId), webhook: !!acfg().webhookUrl });
+const persistConf = () => { const tmp = CONF_PATH + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(conf, null, 2), { mode: 0o600 }); fs.renameSync(tmp, CONF_PATH); };
+// Telegram Bot API call; returns the parsed JSON ({ ok, description, result }).
+async function tg(token, method, body = {}) {
   try {
-    if (channels().telegram) await fetch(`https://api.telegram.org/bot${acfg.telegram.botToken}/sendMessage`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: acfg.telegram.chatId, text }), signal: AbortSignal.timeout(8000) });
-    if (channels().webhook) await fetch(acfg.webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(8000) });
-  } catch (e) { console.error('[alert] notify failed:', e.message); }
+    const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(8000) });
+    return await r.json().catch(() => ({ ok: false, description: `HTTP ${r.status}` }));
+  } catch (e) { return { ok: false, description: e.message }; }
 }
+async function sendTelegram(text) {
+  const c = acfg().telegram; if (!c || !c.botToken || !c.chatId) return { ok: false, error: 'Telegram is not configured' };
+  const j = await tg(c.botToken, 'sendMessage', { chat_id: c.chatId, text });
+  return { ok: !!j.ok, error: j.ok ? undefined : j.description || 'Telegram rejected the message' };
+}
+async function sendWebhook(text) {
+  const u = acfg().webhookUrl; if (!u) return { ok: false, error: 'Webhook is not configured' };
+  try {
+    // `text` works for Slack/Mattermost/generic receivers, `content` for Discord
+    const r = await fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, content: text }), signal: AbortSignal.timeout(8000) });
+    return r.ok ? { ok: true } : { ok: false, error: `Webhook returned HTTP ${r.status}` };
+  } catch (e) { return { ok: false, error: e.message }; }
+}
+async function notify(text) {
+  const c = channels();
+  const rs = await Promise.all([c.telegram && sendTelegram(text), c.webhook && sendWebhook(text)]);
+  for (const r of rs) if (r && !r.ok) console.error('[alert] notify failed:', r.error);
+}
+
+// What the UI may know about notification settings — never the secrets themselves.
+let botNameCache = { token: '', name: null };
+async function botName(token) {
+  if (botNameCache.token === token && botNameCache.name) return botNameCache.name;
+  const j = await tg(token, 'getMe'); const name = j.ok ? j.result.username : null;
+  botNameCache = { token, name }; return name;
+}
+async function alertConfigView() {
+  const a = acfg(); const t = a.telegram && a.telegram.botToken ? a.telegram : null;
+  let wh = null; if (a.webhookUrl) { try { const u = new URL(a.webhookUrl); wh = { host: u.host, hint: '…' + a.webhookUrl.slice(-6) }; } catch {} }
+  return {
+    telegram: t ? { configured: !!t.chatId, bot: await botName(t.botToken), chatId: t.chatId || '', tokenHint: t.botToken.split(':')[0] + ':••••' + t.botToken.slice(-4) } : null,
+    webhook: wh,
+  };
+}
+const TOKEN_RE = /^\d{5,}:[\w-]{30,}$/, CHAT_RE = /^(-?\d{1,20}|@[A-Za-z]\w{3,})$/;
 const host = os.hostname();
 function pushAlert(level, key, title, detail = '') {
   alertLog.push({ id: crypto.randomBytes(4).toString('hex'), ts: Date.now(), level, key, title, detail }); alertLog = alertLog.slice(-100); saveJson('alerts.json', alertLog);
@@ -512,8 +549,43 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Length': fs.statSync(fp).size, 'Content-Disposition': `attachment; filename="${f}"`, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
       return fs.createReadStream(fp).pipe(res);
     }
+    if (p === '/api/alerts/telegram' && req.method === 'POST') {
+      const b = await readBody(req); const a = acfg(); const token = String(b.botToken || '').trim() || (a.telegram && a.telegram.botToken) || '';
+      const chatId = String(b.chatId || '').trim();
+      if (!TOKEN_RE.test(token)) return send(res, 400, { error: 'That doesn’t look like a bot token (123456:ABC…). Create one with @BotFather.' });
+      if (!CHAT_RE.test(chatId)) return send(res, 400, { error: 'Chat ID should be a number (or @channelname)' });
+      const me = await tg(token, 'getMe'); if (!me.ok) return send(res, 400, { error: 'Telegram rejected the token: ' + (me.description || 'unknown error') });
+      a.telegram = { botToken: token, chatId }; persistConf(); botNameCache = { token, name: me.result.username };
+      audit(clientIp(req), 'telegram configured');
+      return send(res, 200, { ok: true, bot: me.result.username });
+    }
+    if (p === '/api/alerts/telegram/detect' && req.method === 'POST') {
+      const b = await readBody(req); const a = acfg(); const token = String(b.botToken || '').trim() || (a.telegram && a.telegram.botToken) || '';
+      if (!TOKEN_RE.test(token)) return send(res, 400, { error: 'Enter the bot token first' });
+      const j = await tg(token, 'getUpdates', { timeout: 0, limit: 100 });
+      if (!j.ok) return send(res, 200, { ok: false, error: j.description || 'Telegram error' });
+      const chats = new Map();
+      for (const u of j.result) { const c = (u.message || u.edited_message || u.channel_post || (u.my_chat_member && u.my_chat_member) || {}).chat; if (c) chats.set(c.id, { id: String(c.id), type: c.type, name: c.title || [c.first_name, c.last_name].filter(Boolean).join(' ') || (c.username ? '@' + c.username : String(c.id)) }); }
+      return send(res, 200, { ok: true, chats: [...chats.values()] });
+    }
+    if (p === '/api/alerts/webhook' && req.method === 'POST') {
+      const b = await readBody(req); let u; try { u = new URL(String(b.url || '').trim()); } catch { return send(res, 400, { error: 'Enter a full URL, e.g. https://hooks.slack.com/services/…' }); }
+      if (!/^https?:$/.test(u.protocol)) return send(res, 400, { error: 'URL must start with http:// or https://' });
+      acfg().webhookUrl = u.toString(); persistConf(); audit(clientIp(req), 'webhook configured');
+      return send(res, 200, { ok: true });
+    }
+    if (p === '/api/alerts/disconnect' && req.method === 'POST') {
+      const b = await readBody(req); const a = acfg();
+      if (b.channel === 'telegram') delete a.telegram; else if (b.channel === 'webhook') delete a.webhookUrl; else return send(res, 400, { error: 'unknown channel' });
+      persistConf(); audit(clientIp(req), `${b.channel} disconnected`); return send(res, 200, { ok: true });
+    }
+    if (p === '/api/alerts/test' && req.method === 'POST') {
+      const b = await readBody(req); const msg = `✅ Kuro @ ${host}: test notification — alerts will arrive here.`;
+      const r = b.channel === 'telegram' ? await sendTelegram(msg) : b.channel === 'webhook' ? await sendWebhook(msg) : { ok: false, error: 'unknown channel' };
+      return send(res, 200, r);
+    }
     if (p === '/api/alerts' && req.method === 'GET') {
-      return send(res, 200, { events: alertLog.slice(-30).reverse(), active: [...alertState].filter(([, v]) => v.firing).map(([k]) => k), channels: channels() });
+      return send(res, 200, { events: alertLog.slice(-30).reverse(), active: [...alertState].filter(([, v]) => v.firing).map(([k]) => k), channels: channels(), config: await alertConfigView() });
     }
     if ((m = p.match(/^\/api\/services\/([\w.-]+)\/versions$/)) && req.method === 'GET') {
       const s = byName(m[1]); if (!s) return send(res, 404, { error: 'unknown service' });
@@ -551,7 +623,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/bandwidth' && req.method === 'GET') return send(res, 200, bw.overview(url.searchParams.get('range') || '24h', url.searchParams.get('iface') || 'all'));
     if (p === '/api/bandwidth/quota' && req.method === 'POST') {
       const err = bw.setQuota(await readBody(req)); if (err) return send(res, 400, { error: err });
-      const tmp = CONF_PATH + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(conf, null, 2), { mode: 0o600 }); fs.renameSync(tmp, CONF_PATH);
+      persistConf();
       audit(clientIp(req), 'bandwidth quota updated'); return send(res, 200, { ok: true });
     }
     if (p === '/api/certs/renew' && req.method === 'POST') { const b = await readBody(req); return send(res, 200, { ok: true, job: ops.renew(b.dryRun === true, clientIp(req)).id }); }
