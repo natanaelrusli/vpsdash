@@ -3,8 +3,15 @@
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 
-module.exports = function jobs({ audit }) {
+module.exports = function jobs({ audit, loadJson, saveJson }) {
   const map = new Map();
+  for (const j of loadJson('jobs.json', [])) {
+    if (j.status === 'running') { j.status = 'failed'; j.ok = false; j.ended = j.ended || Date.now(); j.output += '\n[interrupted: the dashboard restarted while this was running — the underlying process may still be running, see Activity → Detected on server]\n'; }
+    map.set(j.id, j);
+  }
+  let dirty = false;
+  const persist = () => { dirty = false; saveJson('jobs.json', [...map.values()].slice(-100).map((j) => ({ ...j, output: j.output.slice(-30000) }))); };
+  setInterval(() => { if (dirty || [...map.values()].some((j) => j.status === 'running')) persist(); }, 5000).unref();
   const MAX_OUT = 200 * 1024;
   const env = (extra) => ({ ...process.env, PATH: `${process.env.HOME}/.local/bin:${process.env.PATH}`, GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new', ...extra });
 
@@ -21,12 +28,12 @@ module.exports = function jobs({ audit }) {
     });
   }
 
-  function start(title, steps, who, onDone) {
+  function start(title, steps, who, onDone, kind = 'job') {
     const id = crypto.randomBytes(4).toString('hex');
-    const job = { id, title, status: 'running', ok: null, output: '', started: Date.now(), ended: null, step: 0, steps: steps.length };
+    const job = { id, title, kind, who: who || '', status: 'running', ok: null, output: '', started: Date.now(), ended: null, step: 0, steps: steps.length };
     map.set(id, job);
     for (const k of [...map.keys()].slice(0, Math.max(0, map.size - 30))) map.delete(k);
-    audit(who, `job ${title}`);
+    audit(who, `job ${title}`); persist();
     (async () => {
       let ok = true; const queue = [...steps]; let i = 0;
       while (queue.length) {
@@ -37,11 +44,12 @@ module.exports = function jobs({ audit }) {
       }
       if (onDone) try { await onDone({ ...job, ok }); } catch {}
       job.ok = ok; job.status = ok ? 'done' : 'failed'; job.ended = Date.now();
-      job.output += ok ? '\n✔ finished\n' : '\n✘ failed\n';
+      job.output += ok ? '\n✔ finished\n' : '\n✘ failed\n'; persist();
     })();
     return job;
   }
   const get = (id) => map.get(id) || null;
   const list = () => [...map.values()].reverse().map(({ output, ...j }) => j);
-  return { start, get, list };
+  const running = () => [...map.values()].filter((j) => j.status === 'running').length;
+  return { start, get, list, running };
 };

@@ -95,7 +95,7 @@ module.exports = function projects({ conf, run, jobs }) {
     if (fs.existsSync(dest)) return { status: 409, body: { error: `${dirName} already exists in ${ROOT}` } };
     const steps = [{ cmd: 'git', args: ['clone', ...(branch ? ['--branch', branch] : []), '--', r.url, dest], timeout: 15 * 60e3 }];
     if (setup !== false) steps.push({ lazy: () => setupSteps(dest, (command && command.trim()) || detect(dest).command, true) });
-    const job = jobs.start(`Clone ${r.url.replace(/^https:\/\/|\.git$/g, '')}`, steps, who);
+    const job = jobs.start(`Clone ${r.url.replace(/^https:\/\/|\.git$/g, '')}`, steps, who, null, 'git');
     return { status: 200, body: { ok: true, job: job.id, name: dirName } };
   }
   function setup(name, { command, copyEnv }, who) {
@@ -103,11 +103,11 @@ module.exports = function projects({ conf, run, jobs }) {
     const cmd = (command && String(command).trim()) || detect(d).command;
     const steps = setupSteps(d, cmd, copyEnv !== false);
     if (!steps.length) return { status: 400, body: { error: 'Nothing to set up — no recognised project type. Enter a custom command.' } };
-    return { status: 200, body: { ok: true, job: jobs.start(`Setup ${name}`, steps, who).id } };
+    return { status: 200, body: { ok: true, job: jobs.start(`Setup ${name}`, steps, who, null, 'git').id } };
   }
   function pull(name, who) {
     const d = dirOf(name); if (!d || !has(d, '.git')) return { status: 404, body: { error: 'not a git project' } };
-    return { status: 200, body: { ok: true, job: jobs.start(`Pull ${name}`, [{ cmd: 'git', args: ['-C', d, 'pull', '--ff-only'], timeout: 5 * 60e3 }], who).id } };
+    return { status: 200, body: { ok: true, job: jobs.start(`Pull ${name}`, [{ cmd: 'git', args: ['-C', d, 'pull', '--ff-only'], timeout: 5 * 60e3 }], who, null, 'git').id } };
   }
   async function remove(name, confirm, who) {
     const d = dirOf(name); if (!d) return { status: 404, body: { error: 'unknown project' } };

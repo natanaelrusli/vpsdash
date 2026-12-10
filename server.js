@@ -359,10 +359,11 @@ async function doAction(s, action, who, opts = {}) {
 }
 
 const doms = require('./domains')({ conf, run, DATA, loadJson, saveJson, audit, byName });
-const jobs = require('./jobs')({ audit });
+const jobs = require('./jobs')({ audit, loadJson, saveJson });
 const ops = require('./ops')({ conf, run, evaluate, doms, jobs });
 const projects = require('./projects')({ conf, run, jobs });
 const tasks = require('./tasks')({ DATA, loadJson, saveJson, audit, pushAlert });
+const activity = require('./activity')({ run, jobs, tasks, getHistory: () => history, ops, conf });
 
 // Scheduled backups (default: daily) + alert when an app has no recent backup.
 const BK_HOURS = (conf.backups && conf.backups.intervalHours) || 24;
@@ -465,7 +466,7 @@ const server = http.createServer(async (req, res) => {
 
     if (p === '/api/state' && req.method === 'GET') {
       const [system, services] = await Promise.all([systemInfo(), Promise.all(conf.services.map(serviceInfo))]);
-      return send(res, 200, { system, services, links: conf.links || [] });
+      return send(res, 200, { system, services, links: conf.links || [], activeJobs: activity.runningCount() });
     }
     let m;
     if ((m = p.match(/^\/api\/services\/([\w.-]+)\/logs$/)) && req.method === 'GET') {
@@ -559,6 +560,9 @@ const server = http.createServer(async (req, res) => {
       if (m[2] === 'delete') audit(clientIp(req), `project delete ${m[1]}`);
       return send(res, r.status, r.body);
     }
+    // ----- activity (all background work) -----
+    if (p === '/api/activity' && req.method === 'GET') return send(res, 200, await activity.overview());
+    if (p === '/api/activity/log' && req.method === 'GET') { const r = await activity.log(url.searchParams.get('name')); return r ? send(res, 200, r) : send(res, 404, { error: 'unknown log' }); }
     // ----- background tasks -----
     if (p === '/api/tasks' && req.method === 'GET') return send(res, 200, { tasks: tasks.list(), home: process.env.HOME });
     if (p === '/api/tasks' && req.method === 'POST') { const r = tasks.start(await readBody(req), clientIp(req)); return send(res, r.status, r.body); }

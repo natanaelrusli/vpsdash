@@ -16,6 +16,7 @@ import Security from '@/pages/security'
 import Projects from '@/pages/projects'
 import TerminalPage from '@/pages/terminal'
 import Tasks from '@/pages/tasks'
+import ActivityPage from '@/pages/activity'
 
 type Auth = 'checking' | 'in' | 'out'
 
@@ -49,6 +50,7 @@ export default function App() {
               <Route path="projects" element={<Projects />} />
               <Route path="terminal" element={<TerminalPage />} />
               <Route path="tasks" element={<Tasks />} />
+              <Route path="activity" element={<ActivityPage />} />
               <Route path="*" element={null} />
             </Route>
           </Routes>

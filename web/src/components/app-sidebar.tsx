@@ -1,5 +1,5 @@
 import { NavLink, useLocation } from 'react-router'
-import { Activity, Bell, FolderGit2, Globe, ListChecks, LayoutDashboard, LogOut, Server, ShieldCheck, TerminalSquare } from 'lucide-react'
+import { Activity, Bell, FolderGit2, History, Globe, ListChecks, LayoutDashboard, LogOut, Server, ShieldCheck, TerminalSquare } from 'lucide-react'
 import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarMenu, SidebarMenuBadge, SidebarMenuButton, SidebarMenuItem, SidebarRail } from '@/components/ui/sidebar'
 import { isDown } from '@/components/status-banner'
 import { useDashboard } from '@/hooks/use-dashboard'
@@ -18,6 +18,7 @@ const WORK: NavItem[] = [
   { to: '/projects', title: 'Projects', icon: FolderGit2 },
   { to: '/terminal', title: 'Terminal', icon: TerminalSquare },
   { to: '/tasks', title: 'Tasks', icon: ListChecks },
+  { to: '/activity', title: 'Activity', icon: History },
 ]
 export const NAV: NavItem[] = [...MONITOR, ...WORK]
 
@@ -51,6 +52,7 @@ export function AppSidebar({ onSignOut }: { onSignOut: () => void }) {
                   <SidebarMenuButton tooltip={n.title} isActive={n.to === '/' ? pathname === '/' : pathname.startsWith(n.to)} render={<NavLink to={n.to} end={n.to === '/'} />}>
                     <n.icon /><span>{n.title}</span>
                   </SidebarMenuButton>
+                  {n.to === '/activity' && (data?.activeJobs ?? 0) > 0 && <SidebarMenuBadge className="bg-sky-500/15 text-sky-500">{data?.activeJobs}</SidebarMenuBadge>}
                   {n.to === '/services' && issues > 0 && <SidebarMenuBadge className="bg-red-500/15 text-red-500">{issues}</SidebarMenuBadge>}
                 </SidebarMenuItem>
               ))}
@@ -66,6 +68,7 @@ export function AppSidebar({ onSignOut }: { onSignOut: () => void }) {
                   <SidebarMenuButton tooltip={n.title} isActive={n.to === '/' ? pathname === '/' : pathname.startsWith(n.to)} render={<NavLink to={n.to} end={n.to === '/'} />}>
                     <n.icon /><span>{n.title}</span>
                   </SidebarMenuButton>
+                  {n.to === '/activity' && (data?.activeJobs ?? 0) > 0 && <SidebarMenuBadge className="bg-sky-500/15 text-sky-500">{data?.activeJobs}</SidebarMenuBadge>}
                   {n.to === '/services' && issues > 0 && <SidebarMenuBadge className="bg-red-500/15 text-red-500">{issues}</SidebarMenuBadge>}
                 </SidebarMenuItem>
               ))}

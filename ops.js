@@ -16,11 +16,12 @@ module.exports = function ops({ conf, run, evaluate, doms, jobs }) {
     const names = ls.stdout.split('\n').filter((n) => /^[\w.-]+$/.test(n) && n !== 'README');
     const out = [];
     for (const name of names) {
-      const r = await run('sudo', ['-n', 'openssl', 'x509', '-in', `${LE}/${name}/cert.pem`, '-noout', '-enddate', '-ext', 'subjectAltName']);
+      const r = await run('sudo', ['-n', 'openssl', 'x509', '-in', `${LE}/${name}/cert.pem`, '-noout', '-startdate', '-enddate', '-ext', 'subjectAltName']);
       if (!r.ok) continue;
       const end = Date.parse((r.stdout.match(/notAfter=(.+)/) || [])[1] || '');
+      const start = Date.parse((r.stdout.match(/notBefore=(.+)/) || [])[1] || '');
       const domains = [...r.stdout.matchAll(/DNS:([^,\s]+)/g)].map((m) => m[1]);
-      out.push({ name, domains, notAfter: end || null, daysLeft: end ? Math.floor((end - Date.now()) / 864e5) : null });
+      out.push({ name, domains, notBefore: start || null, notAfter: end || null, daysLeft: end ? Math.floor((end - Date.now()) / 864e5) : null });
     }
     certCache = { t: Date.now(), v: out };
     return out;
@@ -30,8 +31,8 @@ module.exports = function ops({ conf, run, evaluate, doms, jobs }) {
     return r.stdout.trim() === 'active';
   }
   const renew = (dryRun, who) => jobs.start(dryRun ? 'Certificate renewal (dry run)' : 'Renew certificates', [
-    { cmd: 'sudo', args: ['-n', 'certbot', 'renew', ...(dryRun ? ['--dry-run'] : []), '--deploy-hook', 'systemctl reload nginx'], timeout: 10 * 60e3 },
-  ], who, () => { certCache.t = 0; });
+    { cmd: 'sudo', args: ['-n', 'certbot', 'renew', '--no-random-sleep-on-renew', ...(dryRun ? ['--dry-run'] : []), '--deploy-hook', 'systemctl reload nginx'], timeout: 10 * 60e3 },
+  ], who, () => { certCache.t = 0; }, 'certs');
 
   // ---------- public uptime probes ----------
   const pub = new Map(); // host -> { ok, status, ms, error, at, hist: [bool], tls }
@@ -144,7 +145,7 @@ module.exports = function ops({ conf, run, evaluate, doms, jobs }) {
   const updates = (mode, who) => jobs.start({ refresh: 'Refresh package lists', security: 'Install security updates', all: 'Install all updates' }[mode], [
     { cmd: 'sudo', args: [...DEB, 'apt-get', 'update'], timeout: 5 * 60e3 },
     ...(mode === 'security' ? [{ cmd: 'sudo', args: ['-n', 'unattended-upgrade', '-v'], timeout: 30 * 60e3 }] : mode === 'all' ? [{ cmd: 'sudo', args: [...DEB, 'apt-get', '-y', 'upgrade'], timeout: 30 * 60e3 }] : []),
-  ], who, () => { secCache.t = 0; });
+  ], who, () => { secCache.t = 0; }, 'updates');
 
   return { certs, domainsOverview, renew, firewall, security, updates };
 };
