@@ -1,8 +1,9 @@
 # vpsdash (Kuro)
 
-Small web console for monitoring and managing a single VPS: services (restart/deploy/rollback), backups with restore and
-off-site copy, subdomains + aliases with HTTPS, certificate and uptime monitoring, firewall/updates overview, git projects
-and a web terminal. Zero-dependency Node server (`server.js` + modules) with a React/Vite frontend in `web/`.
+Small web console for monitoring and managing a single VPS: services (restart/deploy/rollback), 90 days of CPU, memory, disk
+and per-service history, live processes, journal search, alerts with editable thresholds and mutes, backups with restore and
+off-site copy, subdomains + aliases with HTTPS, certificate and uptime monitoring, bandwidth, firewall/updates overview, git
+projects and a web terminal. `Ctrl/⌘ K` jumps to any page or service. Zero-dependency Node server (`server.js` + modules) with a React/Vite frontend in `web/`.
 
 ## Setup
 ```bash

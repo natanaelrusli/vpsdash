@@ -1,4 +1,4 @@
-import { Globe } from 'lucide-react'
+import { BellOff, Globe } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import type { Service } from '@/lib/api'
 import { isHealthy } from '@/lib/format'
@@ -13,7 +13,8 @@ const TONE = { ok: 'bg-emerald-500/15 text-emerald-500', warn: 'bg-amber-500/15 
 
 export function StatusBadge({ svc }: { svc: Service }) {
   const { label, kind } = statusOf(svc)
-  return <Badge variant="secondary" className={cn('h-6 gap-1.5 px-2.5 font-semibold capitalize', TONE[kind])}><span className={cn('size-1.5 rounded-full bg-current', kind === 'ok' && 'animate-pulse')} />{label}</Badge>
+  if (svc.muted && kind !== 'ok') return <Badge variant="secondary" className="h-6 gap-1.5 px-2.5 font-semibold text-muted-foreground capitalize" title="Alerts for this service are muted"><BellOff />{label}</Badge>
+  return <Badge variant="secondary" className={cn('h-6 gap-1.5 px-2.5 font-semibold capitalize', TONE[kind])}><span className={cn('size-1.5 rounded-full bg-current')} />{label}</Badge>
 }
 
 export function VersionBadge({ svc: s }: { svc: Service }) {

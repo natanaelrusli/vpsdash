@@ -16,15 +16,15 @@ interface Monitor {
   bars?: Bar[]; days?: { t: number; n: number; up: number }[]; rs?: { t: number; ms: number | null }[]
   incidents?: { start: number; end: number | null; reason: string; duration: number }[]; incidents24h?: number
 }
-interface Data { monitors: Monitor[]; interval: number; totals: { up: number; down: number; pending: number; h24: number | null; d7: number | null; d30: number | null; incidents24h: number } }
+export interface UptimeData { monitors: Monitor[]; interval: number; totals: { up: number; down: number; pending: number; h24: number | null; d7: number | null; d30: number | null; incidents24h: number } }
 
-const pct = (v: number | null | undefined) => (v == null ? '—' : `${v % 1 === 0 ? v.toFixed(0) : v.toFixed(v >= 99.9 ? 3 : 2)}%`)
+export const pct = (v: number | null | undefined) => (v == null ? '—' : `${v % 1 === 0 ? v.toFixed(0) : v.toFixed(v >= 99.9 ? 3 : 2)}%`)
 const dur = (ms: number) => { const s = Math.round(ms / 1000); if (s < 60) return `${s}s`; const m = Math.floor(s / 60); if (m < 60) return `${m}m ${s % 60}s`; const h = Math.floor(m / 60); if (h < 48) return `${h}h ${m % 60}m`; return `${Math.floor(h / 24)}d ${h % 24}h` }
 const when = (t: number) => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 const tone = (v: number | null | undefined) => (v == null ? '' : v >= 99.9 ? 'text-emerald-500' : v >= 99 ? 'text-amber-500' : 'text-red-500')
 
 /** Status history: one thin bar per slot. Colour is never the only cue — the tooltip spells the state out. */
-function Bars({ bars, className, height = 28, label }: { bars: { key: number; state: 'up' | 'down' | 'partial' | 'none'; tip: string }[]; className?: string; height?: number; label: string }) {
+export function Bars({ bars, className, height = 28, label }: { bars: { key: number; state: 'up' | 'down' | 'partial' | 'none'; tip: string }[]; className?: string; height?: number; label: string }) {
   const [h, setH] = useState<number | null>(null)
   const fill = { up: 'bg-emerald-500', down: 'bg-red-500', partial: 'bg-amber-500', none: 'bg-muted-foreground/20' } as const
   return (
@@ -36,7 +36,7 @@ function Bars({ bars, className, height = 28, label }: { bars: { key: number; st
     </div>
   )
 }
-const halfHourBars = (m: Monitor) => (m.bars ?? []).map((b) => ({ key: b.t, state: (b.n === 0 ? 'none' : b.up === b.n ? 'up' : b.up === 0 ? 'down' : 'partial') as 'up' | 'down' | 'partial' | 'none', tip: `${new Date(b.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · ${b.n === 0 ? 'no data' : b.up === b.n ? `up${b.ms != null ? ` · ${b.ms} ms` : ''}` : b.up === 0 ? 'down' : `${Math.round((100 * b.up) / b.n)}% up`}` }))
+export const halfHourBars = (m: Monitor) => (m.bars ?? []).map((b) => ({ key: b.t, state: (b.n === 0 ? 'none' : b.up === b.n ? 'up' : b.up === 0 ? 'down' : 'partial') as 'up' | 'down' | 'partial' | 'none', tip: `${new Date(b.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · ${b.n === 0 ? 'no data' : b.up === b.n ? `up${b.ms != null ? ` · ${b.ms} ms` : ''}` : b.up === 0 ? 'down' : `${Math.round((100 * b.up) / b.n)}% up`}` }))
 
 function Spark({ m }: { m: Monitor }) {
   const v = (m.bars ?? []).map((b) => b.ms); const nums = v.filter((x): x is number => x != null)
@@ -106,7 +106,7 @@ function Detail({ m, onClose }: { m: Monitor | null; onClose: () => void }) {
 }
 
 export function UptimeMonitors() {
-  const { data } = usePoll<Data>('/api/uptime', 15000)
+  const { data } = usePoll<UptimeData>('/api/uptime', 15000)
   const [q, setQ] = useState(''); const [open, setOpen] = useState<string | null>(null)
   const list = useMemo(() => (data?.monitors ?? []).filter((m) => !q.trim() || m.host.includes(q.trim().toLowerCase())), [data, q])
   const t = data?.totals

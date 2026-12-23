@@ -1,37 +1,37 @@
 import { CheckCircle2, ExternalLink, TriangleAlert } from 'lucide-react'
 import { Card } from '@/components/ui/card'
-import { Badge } from '@/components/ui/badge'
-import type { DashState } from '@/lib/api'
+import { ActiveAlertRow, type ActiveAlert } from '@/components/alerts-card'
+import type { DashState, Service } from '@/lib/api'
 import { isHealthy } from '@/lib/format'
 
-export const isDown = (s: DashState['services'][number]) => s.state !== 'active' || (s.health != null && !isHealthy(s.health))
+export const isDown = (s: Service) => s.state !== 'active' || (s.health != null && !isHealthy(s.health))
+/** Down, and nobody has muted it: this is what badges and headlines count. */
+export const needsAttention = (s: Service) => isDown(s) && !s.muted
 
-export function StatusBanner({ data }: { data: DashState }) {
-  const down = data.services.filter(isDown)
-  const { mem, disk } = data.system
-  const memPct = ((mem.total - mem.available) / mem.total) * 100, diskPct = (disk.used / disk.size) * 100
-  const warns: string[] = []
-  if (memPct > 90) warns.push(`memory ${memPct.toFixed(0)}%`)
-  if (diskPct > 85) warns.push(`disk ${diskPct.toFixed(0)}%`)
-
-  let kind: 'ok' | 'bad' | 'warn' = 'ok'
-  let title = 'All systems operational'
-  let sub = `${data.services.length} services running normally`
-  if (down.length) { kind = 'bad'; title = `${down.length} service${down.length > 1 ? 's' : ''} need attention`; sub = down.map((x) => x.label).join(', ') }
-  else if (warns.length) { kind = 'warn'; title = 'Resource warning'; sub = 'High usage: ' + warns.join(', ') }
-
-  const tone = { ok: 'bg-emerald-500/15 text-emerald-500', bad: 'bg-red-500/15 text-red-500', warn: 'bg-amber-500/15 text-amber-500' }[kind]
+/** One sentence on the state of the server, followed by whatever is wrong right now. */
+export function StatusBanner({ data, active, onChanged }: { data: DashState; active: ActiveAlert[]; onChanged: () => void }) {
+  const open = active.filter((a) => !a.muted), muted = active.length - open.length
+  // A service that just went down shows up here before its alert has fired.
+  const fresh = data.services.filter((s) => needsAttention(s) && !open.some((a) => a.key === 'svc:' + s.name))
+  const n = open.length + fresh.length
   return (
-    <Card className="mb-4 flex-row flex-wrap items-center gap-4 px-5 py-4" role="status">
-      <div className={`grid size-10 place-items-center rounded-xl ${tone}`}>{kind === 'ok' ? <CheckCircle2 className="size-5" /> : <TriangleAlert className="size-5" />}</div>
-      <div><div className="font-semibold">{title}</div><div className="text-sm text-muted-foreground">{sub}</div></div>
-      <div className="ml-auto flex flex-wrap gap-2">
-        {data.links.map((l) => (
-          <a key={l.label} href={l.url} target="_blank" rel="noopener noreferrer">
-            <Badge variant="outline" className="h-7 gap-1.5 px-3 text-[13px] font-normal text-muted-foreground hover:text-foreground">{l.label}<ExternalLink className="size-3" /></Badge>
-          </a>
-        ))}
+    <Card className="gap-0 py-0" role="status">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+        {n ? <TriangleAlert className="size-5 text-red-500" /> : <CheckCircle2 className="size-5 text-emerald-500" />}
+        <div className="text-[15px] font-semibold">{n ? `${n} thing${n > 1 ? 's need' : ' needs'} attention` : 'Everything is running normally'}</div>
+        <div className="text-sm text-muted-foreground">{data.services.filter((s) => !isDown(s)).length} of {data.services.length} services healthy{muted > 0 && `, ${muted} muted alert${muted > 1 ? 's' : ''}`}</div>
+        {data.links.length > 0 && (
+          <div className="ml-auto flex flex-wrap gap-x-4 gap-y-1">
+            {data.links.map((l) => <a key={l.label} href={l.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-[13px] text-muted-foreground hover:text-foreground hover:underline">{l.label}<ExternalLink className="size-3" /></a>)}
+          </div>
+        )}
       </div>
+      {n > 0 && (
+        <div className="border-t bg-red-500/[0.04]">
+          {open.map((a) => <ActiveAlertRow key={a.key} a={a} onChanged={onChanged} />)}
+          {fresh.map((s) => <ActiveAlertRow key={s.name} a={{ key: 'svc:' + s.name, title: `${s.label} is ${s.state === 'active' ? 'not responding' : s.state}`, detail: '', since: null, muted: false }} onChanged={onChanged} pending />)}
+        </div>
+      )}
     </Card>
   )
 }

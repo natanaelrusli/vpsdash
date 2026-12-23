@@ -69,7 +69,7 @@ function QuotaCard({ q, reload }: { q: Data['quota']; reload: () => void }) {
         </div>
       ) : (<>
         <div className="flex items-baseline justify-between"><span className="text-2xl font-semibold tabular-nums">{q.pct}%</span><span className="text-sm text-muted-foreground tabular-nums">{fmtB(q.used)} of {q.gb} GB · counting {q.count === 'both' ? 'in + out' : q.count + 'bound'}</span></div>
-        <div className="h-2 overflow-hidden rounded-full bg-muted"><div className={cn('h-full rounded-full', q.pct >= q.alertPct ? 'bg-red-500' : q.pct >= q.alertPct - 15 ? 'bg-amber-500' : 'bg-primary')} style={{ width: `${Math.min(100, q.pct)}%` }} /></div>
+        <div className="h-2 overflow-hidden rounded-full bg-muted"><div className={cn('h-full rounded-full', q.pct >= q.alertPct ? 'bg-red-500' : q.pct >= q.alertPct - 15 ? 'bg-amber-500' : 'bg-(--viz-1)')} style={{ width: `${Math.min(100, q.pct)}%` }} /></div>
         <p className="text-xs text-muted-foreground">Cycle {new Date(q.cycleStart).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })} → resets {new Date(q.cycleEnd).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })} (in {Math.max(0, Math.ceil((q.cycleEnd - Date.now()) / 864e5))} days). Alert at {q.alertPct}%.{q.since && q.since > q.cycleStart ? ` Usage is counted from ${new Date(q.since).toLocaleDateString([], { month: 'short', day: 'numeric' })}, when recording began, so it may under-count this cycle.` : ''}</p>
       </>)}
     </Card>

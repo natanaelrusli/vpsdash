@@ -104,8 +104,8 @@ export function NotificationsCard({ config, reload }: { config: NotifyConfig | u
   }
   const tg = config?.telegram, wh = config?.webhook
   const Row = ({ icon: I, title, connected, children, actions }: { icon: typeof Bell; title: string; connected: boolean; children: React.ReactNode; actions: React.ReactNode }) => (
-    <div className="flex flex-wrap items-center gap-3 border-b px-5 py-3.5 last:border-0">
-      <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary"><I className="size-4.5" /></div>
+    <div className="flex flex-wrap items-center gap-3 border-b px-4 py-3.5 last:border-0">
+      <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-muted"><I className="size-4.5" /></div>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 text-sm font-medium">{title}{connected ? <Badge variant="secondary" className="h-5 gap-1 bg-emerald-500/15 text-[11px] text-emerald-500"><CheckCircle2 className="size-3" />Connected</Badge> : <Badge variant="secondary" className="h-5 text-[11px]">Not connected</Badge>}</div>
         <div className="truncate text-xs text-muted-foreground">{children}</div>
@@ -115,7 +115,7 @@ export function NotificationsCard({ config, reload }: { config: NotifyConfig | u
   )
   return (
     <section>
-      <h2 className="mb-3 flex items-center gap-2 text-[15px] font-semibold"><Bell className="size-4 text-muted-foreground" />Notifications</h2>
+      <h2 className="mb-3 text-[15px] font-semibold">Where alerts go</h2>
       <Card className="gap-0 py-0">
         <Row icon={Send} title="Telegram" connected={!!tg?.configured}
           actions={tg ? (<><Button size="sm" variant="outline" disabled={!!busy} onClick={() => test('telegram')}>{busy === 'ttelegram' ? <Loader2 className="animate-spin" /> : <Send />}Test</Button><Button size="sm" variant="outline" onClick={() => setTgOpen(true)}>Edit</Button><Button size="icon-sm" variant="ghost" aria-label="Disconnect Telegram" disabled={!!busy} onClick={() => disconnect('telegram')}><Unplug className="text-red-500" /></Button></>) : <Button size="sm" onClick={() => setTgOpen(true)}>Connect</Button>}>
@@ -126,7 +126,7 @@ export function NotificationsCard({ config, reload }: { config: NotifyConfig | u
           {wh ? <>POST to <span className="font-mono">{wh.host}</span> <span className="font-mono">{wh.hint}</span></> : 'Send alerts to Slack, Discord, n8n, Zapier or any URL.'}
         </Row>
       </Card>
-      <p className="mt-2 text-xs text-muted-foreground">Everything is also kept in the in-app feed below. Secrets stay on the server and are never sent back to the browser.</p>
+      <p className="mt-2 text-xs text-muted-foreground">Alerts are always kept in the history below. Secrets stay on the server and are never sent back to the browser.</p>
       <TelegramDialog key={String(tgOpen) + (tg?.chatId ?? '')} open={tgOpen} cfg={tg ?? null} onClose={() => setTgOpen(false)} onSaved={reload} />
       <WebhookDialog key={'w' + String(whOpen)} open={whOpen} onClose={() => setWhOpen(false)} onSaved={reload} />
     </section>

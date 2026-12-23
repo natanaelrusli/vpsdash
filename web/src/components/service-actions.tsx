@@ -14,8 +14,8 @@ export function ServiceActions({ svc: s, busy, onAction, onLogs, onHistory, onBa
   return (
     <div className="flex items-center gap-1.5">
       {s.actions.includes('start') && !running && <Button size="sm" disabled={busy} onClick={() => onAction(s, 'start')}>{icon(Play)}Start</Button>}
-      {canDeploy && <Button size="sm" disabled={busy} onClick={() => onAction(s, 'deploy')}>{icon(Upload)}Deploy</Button>}
-      {s.actions.includes('restart') && <Button size="sm" variant="outline" disabled={busy} onClick={() => onAction(s, 'restart')}>{icon(RotateCw)}Restart</Button>}
+      {canDeploy && <Button size="sm" variant="outline" disabled={busy} onClick={() => onAction(s, 'deploy')}>{icon(Upload)}Deploy</Button>}
+      {s.actions.includes('restart') && (running || !s.actions.includes('start')) && <Button size="sm" variant="outline" disabled={busy} onClick={() => onAction(s, 'restart')}>{icon(RotateCw)}Restart</Button>}
       <Button size="sm" variant="outline" onClick={() => onLogs(s)}><FileText />Logs</Button>
       <DropdownMenu>
         <DropdownMenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label={`More actions for ${s.label}`} />}><MoreHorizontal /></DropdownMenuTrigger>

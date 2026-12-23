@@ -10,7 +10,7 @@ module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
   let db = loadJson('bandwidth.json', { mins: [], hours: [] });
   const dayOf = (t) => { const d = new Date(t); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
   if (!db.days) { db.days = []; for (const h of db.hours) { const t = dayOf(h.t); let d = db.days[db.days.length - 1]; if (!d || d.t !== t) { d = { t, i: {} }; db.days.push(d); } mergeInto(d.i, h.i); } } // bucket: { t, i: { iface: [rxBytes, txBytes, rxPeakBps, txPeakBps] } }
-  let last = null, cur = null, live = {}, totals = {};
+  let last = null, cur = null, live = {}, totals = {}; const recent = { rx: [], tx: [] }; // last 10 min, 5 s apart
 
   function read() {
     const out = {};
@@ -36,6 +36,7 @@ module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
     saveJson('bandwidth.json', db);
     quota();
   }
+  const liveTotal = () => Object.values(live).reduce((a, v) => [a[0] + v[0], a[1] + v[1]], [0, 0]);
   function sample() {
     try {
       const now = Date.now(), c = read(); totals = c;
@@ -51,6 +52,7 @@ module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
           const b = (cur.i[n] ||= [0, 0, 0, 0]); b[0] += rx; b[1] += tx; b[2] = Math.max(b[2], rx / dt); b[3] = Math.max(b[3], tx / dt);
         }
       }
+      if (last) { const [r, t] = liveTotal(); recent.rx.push(Math.round(r)); recent.tx.push(Math.round(t)); if (recent.rx.length > 120) { recent.rx.shift(); recent.tx.shift(); } }
       last = { t: now, c };
     } catch (e) { console.error('[bandwidth]', e.message); }
   }
@@ -146,5 +148,5 @@ module.exports = function bandwidth({ loadJson, saveJson, conf, evaluate }) {
     conf.bandwidth = { ...(conf.bandwidth || {}), quotaGB: g, quotaCount: count, alertPct: a, quotaCycle: cy, cycleDay: d, cycleMonth: m };
     return null;
   }
-  return { overview, setQuota };
+  return { overview, setQuota, live: () => { const [rx, tx] = liveTotal(); return { rx, tx }; }, recent: () => recent };
 };

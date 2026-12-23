@@ -95,6 +95,8 @@
   ],
   "alerts": {
     "thresholds": {
+      "cpu": 95,
+      "cpuMinutes": 5,
       "disk": 85,
       "mem": 90,
       "swap": 80,

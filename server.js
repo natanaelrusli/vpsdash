@@ -53,46 +53,15 @@ const run = (cmd, args, opts = {}) => new Promise((resolve) => {
 });
 const byName = (n) => conf.services.find((s) => s.name === n);
 
-// ---------- system metrics (sampled in background) ----------
-const HISTORY = 120; // 120 samples * 5s = 10 min
-const hist = { cpu: [], mem: [], load: [] };
-let lastCpu = null;
-function readCpu() {
-  const l = fs.readFileSync('/proc/stat', 'utf8').split('\n')[0].trim().split(/\s+/).slice(1).map(Number);
-  const idle = l[3] + l[4]; const total = l.reduce((a, b) => a + b, 0);
-  return { idle, total };
-}
-function meminfo() {
-  const m = {};
-  for (const line of fs.readFileSync('/proc/meminfo', 'utf8').split('\n')) {
-    const [k, v] = line.split(':'); if (v) m[k] = parseInt(v, 10) * 1024;
-  }
-  return m;
-}
-function sample() {
-  const c = readCpu(); let cpu = 0;
-  if (lastCpu) cpu = Math.max(0, Math.min(100, 100 * (1 - (c.idle - lastCpu.idle) / Math.max(1, c.total - lastCpu.total))));
-  lastCpu = c;
-  const m = meminfo();
-  const mem = 100 * (1 - m.MemAvailable / m.MemTotal);
-  const push = (a, v) => { a.push(+v.toFixed(1)); if (a.length > HISTORY) a.shift(); };
-  push(hist.cpu, cpu); push(hist.mem, mem); push(hist.load, os.loadavg()[0]);
-}
-sample(); setInterval(sample, 5000).unref();
-
-async function systemInfo() {
-  const m = meminfo();
-  const df = await run('df', ['-B1', '--output=size,used,avail', '/']);
-  const [size, used, avail] = (df.stdout.trim().split('\n')[1] || '').trim().split(/\s+/).map(Number);
-  const ps = await run('ps', ['-eo', 'pid,comm,%cpu,rss', '--sort=-rss']);
-  const top = ps.stdout.trim().split('\n').slice(1, 9).map((l) => {
-    const p = l.trim().split(/\s+/); return { pid: +p[0], name: p[1], cpu: +p[2], rss: +p[3] * 1024 };
-  });
+// ---------- system metrics (sampled in background by metrics.js) ----------
+function systemInfo() {
+  const m = metrics.meminfo(), d = metrics.rootDisk(), hist = metrics.hist;
   return {
     hostname: os.hostname(), uptime: os.uptime(), cores: os.cpus().length, load: os.loadavg(),
     cpu: hist.cpu[hist.cpu.length - 1] || 0,
     mem: { total: m.MemTotal, available: m.MemAvailable, swapTotal: m.SwapTotal, swapFree: m.SwapFree },
-    disk: { size, used, avail }, top, history: hist,
+    disk: { size: d.size, used: d.used, avail: d.avail }, disks: metrics.disks(), io: metrics.io(), net: bw.live(),
+    history: { ...hist, ...bw.recent() },
   };
 }
 
@@ -114,7 +83,7 @@ async function serviceInfo(s) {
   return {
     name: s.name, label: s.label || s.name, group: s.group || 'apps', unit: s.unit,
     state: p.ActiveState || 'unknown', sub: p.SubState || '', pid: +p.MainPID || 0, mem, uptime,
-    restarts: +p.NRestarts || 0, health, actions: s.actions || ['restart'], deployApp: s.deployApp || null,
+    restarts: +p.NRestarts || 0, cpu: (metrics.service(s.name) || {}).cpu ?? null, muted: isMuted('svc:' + s.name), health, actions: s.actions || ['restart'], deployApp: s.deployApp || null,
     version: s.deployApp ? await runningVersion(s.deployApp) : null,
     backup: !!s.backup,
     port: s.port || (s.health && +(s.health.match(/:(\d+)/) || [])[1]) || null, domains: doms.summary(s.name),
@@ -298,7 +267,9 @@ function saveBackupConfig(s, b) {
 
 // Alerts: in-app feed always; optional Telegram / webhook in config.json -> "alerts".
 const acfg = () => (conf.alerts ||= {});
-const TH = { disk: 85, mem: 90, swap: 80, downChecks: 2, ...(acfg().thresholds || {}) };
+// Percent thresholds (0 = off). CPU must stay high for `cpuMinutes` before it alerts, since short spikes are normal.
+const TH_DEFAULTS = { cpu: 95, cpuMinutes: 5, disk: 85, mem: 90, swap: 80, downChecks: 2 };
+const TH = { ...TH_DEFAULTS, ...(acfg().thresholds || {}) };
 const channels = () => ({ telegram: !!(acfg().telegram && acfg().telegram.botToken && acfg().telegram.chatId), webhook: !!acfg().webhookUrl });
 const persistConf = () => { const tmp = CONF_PATH + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(conf, null, 2), { mode: 0o600 }); fs.renameSync(tmp, CONF_PATH); };
 // Telegram Bot API call; returns the parsed JSON ({ ok, description, result }).
@@ -348,29 +319,54 @@ function pushAlert(level, key, title, detail = '') {
   alertLog.push({ id: crypto.randomBytes(4).toString('hex'), ts: Date.now(), level, key, title, detail }); alertLog = alertLog.slice(-100); saveJson('alerts.json', alertLog);
   notify(`${level === 'ok' ? '✅' : level === 'info' ? 'ℹ️' : '🚨'} Kuro @ ${host}: ${title}${detail ? '\n' + detail : ''}`);
 }
-const alertState = new Map(); // key -> { bad: consecutive failing checks, firing }
-function evaluate(key, bad, title, detail, need) {
+const CHECK_MS = 30000;
+// key -> { bad: consecutive failing checks, firing, title, detail, since, seen }. Firing alerts are persisted so a restart
+// neither repeats them nor forgets that they are still active.
+const alertState = new Map(Object.entries(loadJson('alert-state.json', {})).map(([k, v]) => [k, { ...v, bad: 0, firing: true, seen: Date.now() }]));
+let mutes = loadJson('mutes.json', {}); // key -> expiry timestamp, or 0 for "until unmuted"
+const saveAlertState = () => saveJson('alert-state.json', Object.fromEntries([...alertState].filter(([, v]) => v.firing).map(([k, { title, detail, since }]) => [k, { title, detail, since }])));
+function isMuted(key) { const u = mutes[key]; if (u === undefined) return false; if (u && u < Date.now()) { delete mutes[key]; saveJson('mutes.json', mutes); return false; } return true; }
+function evaluate(key, bad, title, detail, need, okTitle) {
   const st = alertState.get(key) || { bad: 0, firing: false };
-  st.bad = bad ? st.bad + 1 : 0;
-  if (bad && !st.firing && st.bad >= (need || TH.downChecks)) { st.firing = true; pushAlert('alert', key, title, detail); }
-  else if (!bad && st.firing) { st.firing = false; pushAlert('ok', key, `Recovered: ${title}`); }
+  st.bad = bad ? st.bad + 1 : 0; st.seen = Date.now();
+  if (bad && st.firing) { st.title = title; st.detail = detail; }
+  if (bad && !st.firing && !isMuted(key) && st.bad >= (need || TH.downChecks)) { Object.assign(st, { firing: true, title, detail, since: Date.now() }); alertState.set(key, st); saveAlertState(); pushAlert('alert', key, title, detail); }
+  else if (!bad && st.firing) { st.firing = false; alertState.set(key, st); saveAlertState(); if (!isMuted(key)) pushAlert('ok', key, okTitle || `Recovered: ${title}`); }
   alertState.set(key, st);
+}
+// Forget alerts whose subject no longer exists (service, domain or certificate removed): nothing has evaluated them for hours.
+setInterval(() => { let n = 0; for (const [k, v] of alertState) if (v.seen < Date.now() - 3 * 3600e3) { alertState.delete(k); n++; } if (n) saveAlertState(); }, 3600e3).unref();
+const activeAlerts = () => [...alertState].filter(([, v]) => v.firing).map(([key, v]) => ({ key, title: v.title || key, detail: v.detail || '', since: v.since || null, muted: isMuted(key) }));
+// Once firing, a resource alert clears only 5 points below its threshold, so a value hovering at the limit doesn't flap.
+function evaluateLevel(key, label, pct, limit, need) {
+  const firing = (alertState.get(key) || {}).firing;
+  evaluate(key, limit > 0 && pct > (firing ? limit - 5 : limit), `${label} ${pct.toFixed(0)}% used`, `threshold ${limit}%`, need, `${label} back to normal (${pct.toFixed(0)}%)`);
 }
 async function checkAlerts() {
   try {
-    const [sys, svcs] = await Promise.all([systemInfo(), Promise.all(conf.services.map(serviceInfo))]);
+    const sys = systemInfo(), svcs = await Promise.all(conf.services.map(serviceInfo));
     for (const v of svcs) {
       const down = v.state !== 'active' || (v.health != null && !(v.health.status >= 200 && v.health.status < 400));
-      evaluate('svc:' + v.name, down, `${v.label} is down`, `state=${v.state}${v.health ? `, health=${v.health.status}` : ''}`);
+      evaluate('svc:' + v.name, down, `${v.label} is down`, v.state !== 'active' ? `systemd reports it as ${v.state}` : v.health && v.health.status ? `health check returned HTTP ${v.health.status}` : 'health check got no answer', 0, `${v.label} is back up`);
     }
-    const diskPct = 100 * sys.disk.used / sys.disk.size, memPct = 100 * (1 - sys.mem.available / sys.mem.total);
-    const swapPct = sys.mem.swapTotal ? 100 * (1 - sys.mem.swapFree / sys.mem.swapTotal) : 0;
-    evaluate('disk', diskPct > TH.disk, `Disk ${diskPct.toFixed(0)}% full`, `threshold ${TH.disk}%`);
-    evaluate('mem', memPct > TH.mem, `Memory ${memPct.toFixed(0)}% used`, `threshold ${TH.mem}%`);
-    evaluate('swap', swapPct > TH.swap, `Swap ${swapPct.toFixed(0)}% used`, `threshold ${TH.swap}%`);
+    const recent = sys.history.cpu.slice(-CHECK_MS / 5000); // average since the previous check
+    if (recent.length) evaluateLevel('cpu', 'CPU', recent.reduce((a, b) => a + b, 0) / recent.length, TH.cpu, Math.max(1, Math.round(TH.cpuMinutes * 60e3 / CHECK_MS)));
+    for (const d of sys.disks) evaluateLevel(d.mount === '/' ? 'disk' : 'disk:' + d.mount, d.mount === '/' ? 'Disk' : `Disk ${d.mount}`, 100 * d.used / d.size, TH.disk);
+    evaluateLevel('mem', 'Memory', 100 * (1 - sys.mem.available / sys.mem.total), TH.mem);
+    evaluateLevel('swap', 'Swap', sys.mem.swapTotal ? 100 * (1 - sys.mem.swapFree / sys.mem.swapTotal) : 0, TH.swap);
   } catch (e) { console.error('[alert] check failed:', e.message); }
 }
-setTimeout(checkAlerts, 15000).unref(); setInterval(checkAlerts, 30000).unref();
+// Validate and store new thresholds. Returns an error message or null.
+function setThresholds(b) {
+  const next = {};
+  for (const [k, lo, hi] of [['cpu', 10, 100], ['mem', 10, 100], ['swap', 10, 100], ['disk', 10, 100], ['cpuMinutes', 1, 60], ['downChecks', 1, 20]]) {
+    const v = Number(b[k] ?? TH[k]);
+    if (!Number.isInteger(v) || !((v === 0 && hi === 100) || (v >= lo && v <= hi))) return `${k} must be a whole number between ${lo} and ${hi}${hi === 100 ? ', or off' : ''}`;
+    next[k] = v;
+  }
+  Object.assign(TH, next); acfg().thresholds = { ...(acfg().thresholds || {}), ...next }; persistConf(); return null;
+}
+setTimeout(checkAlerts, 15000).unref(); setInterval(checkAlerts, CHECK_MS).unref();
 
 async function doAction(s, action, who, opts = {}) {
   if (action !== 'backup' && !(s.actions || ['restart']).includes(action)) return { status: 403, body: { error: 'action not allowed' } };
@@ -409,6 +405,8 @@ async function doAction(s, action, who, opts = {}) {
   } finally { busy.delete(s.name); }
 }
 
+const metrics = require('./metrics')({ loadJson, saveJson, run, conf });
+const system = require('./system')({ run, conf });
 const doms = require('./domains')({ conf, run, DATA, loadJson, saveJson, audit, byName });
 const jobs = require('./jobs')({ audit, loadJson, saveJson });
 const bw = require('./bandwidth')({ loadJson, saveJson, conf, evaluate });
@@ -519,7 +517,7 @@ const server = http.createServer(async (req, res) => {
 
     if (p === '/api/state' && req.method === 'GET') {
       const [system, services] = await Promise.all([systemInfo(), Promise.all(conf.services.map(serviceInfo))]);
-      return send(res, 200, { system, services, links: conf.links || [], activeJobs: activity.runningCount(), version: VERSION });
+      return send(res, 200, { system, services, links: conf.links || [], activeJobs: activity.runningCount(), activeAlerts: activeAlerts().filter((a) => !a.muted).length, version: VERSION });
     }
     let m;
     if ((m = p.match(/^\/api\/services\/([\w.-]+)\/logs$/)) && req.method === 'GET') {
@@ -598,8 +596,19 @@ const server = http.createServer(async (req, res) => {
       const r = b.channel === 'telegram' ? await sendTelegram(msg) : b.channel === 'webhook' ? await sendWebhook(msg) : { ok: false, error: 'unknown channel' };
       return send(res, 200, r);
     }
+    if (p === '/api/alerts/thresholds' && req.method === 'POST') {
+      const err = setThresholds(await readBody(req)); if (err) return send(res, 400, { error: err });
+      audit(clientIp(req), 'alert thresholds updated'); return send(res, 200, { ok: true });
+    }
+    if (p === '/api/alerts/mute' && req.method === 'POST') {
+      const b = await readBody(req); const key = String(b.key || '');
+      if (!alertState.has(key) && !(key in mutes)) return send(res, 404, { error: 'unknown alert' });
+      const h = Number(b.hours);
+      if (b.unmute === true) delete mutes[key]; else if (h >= 0 && h <= 24 * 90) mutes[key] = h ? Date.now() + h * 3600e3 : 0; else return send(res, 400, { error: 'bad duration' });
+      saveJson('mutes.json', mutes); audit(clientIp(req), `${b.unmute === true ? 'unmute' : 'mute'} ${key}`); return send(res, 200, { ok: true });
+    }
     if (p === '/api/alerts' && req.method === 'GET') {
-      return send(res, 200, { events: alertLog.slice(-30).reverse(), active: [...alertState].filter(([, v]) => v.firing).map(([k]) => k), channels: channels(), config: await alertConfigView() });
+      return send(res, 200, { events: alertLog.slice().reverse(), active: activeAlerts(), mutes: Object.keys(mutes).filter(isMuted).map((key) => ({ key, until: mutes[key] })), thresholds: TH, defaults: TH_DEFAULTS, channels: channels(), config: await alertConfigView() });
     }
     if ((m = p.match(/^\/api\/services\/([\w.-]+)\/versions$/)) && req.method === 'GET') {
       const s = byName(m[1]); if (!s) return send(res, 404, { error: 'unknown service' });
@@ -647,6 +656,15 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req); if (!['refresh', 'security', 'all'].includes(b.mode)) return send(res, 400, { error: 'bad mode' });
       return send(res, 200, { ok: true, job: ops.updates(b.mode, clientIp(req)).id });
     }
+    // ----- metrics history, processes, journal -----
+    if (p === '/api/metrics' && req.method === 'GET') return send(res, 200, metrics.query(url.searchParams.get('range')));
+    if (p === '/api/processes' && req.method === 'GET') return send(res, 200, await system.processes());
+    if ((m = p.match(/^\/api\/processes\/(\d+)\/signal$/)) && req.method === 'POST') {
+      const b = await readBody(req); const r = system.signal(+m[1], b.signal, b.start); if (r.status === 200) audit(clientIp(req), `SIG${b.signal} pid ${m[1]}`);
+      return send(res, r.status, r.body);
+    }
+    if (p === '/api/logs' && req.method === 'GET') { const r = await system.logs(Object.fromEntries(url.searchParams)); return send(res, r.error ? 400 : 200, r); }
+    if (p === '/api/logs/units' && req.method === 'GET') return send(res, 200, await system.units());
     // ----- jobs -----
     if (p === '/api/jobs' && req.method === 'GET') return send(res, 200, { jobs: jobs.list() });
     if ((m = p.match(/^\/api\/jobs\/(\w+)$/)) && req.method === 'GET') { const j = jobs.get(m[1]); return j ? send(res, 200, j) : send(res, 404, { error: 'unknown job' }); }
@@ -682,3 +700,5 @@ const server = http.createServer(async (req, res) => {
 });
 const term = require('./terminal')({ server, isAuthed: authed, run, audit, clientIp });
 server.listen(conf.port || 4100, conf.host || '127.0.0.1', () => console.log(`vpsdash on ${conf.host || '127.0.0.1'}:${conf.port || 4100}`));
+// Exit through process.exit so the 'exit' handlers save buffered metrics and uptime data (a bare signal skips them).
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
