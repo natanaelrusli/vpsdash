@@ -10,6 +10,7 @@ const crypto = require('crypto');
 
 const POLL_MS = 25e3;          // below the ~60-100s idle limits of nginx and Cloudflare
 const LOST_MS = 90e3;          // a building runner that is silent this long is considered gone
+const STATS_MAX_AGE = 45e3;    // runners report every 10s; older numbers are not "current"
 const PENDING_MS = 3600e3;     // how long a job waits for a runner to come online
 const REG_MS = 3600e3;
 const MAX_ARTIFACT = 2 * 1024 ** 3;
@@ -19,12 +20,13 @@ const REF_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._\/-]{0,99}$/;
 module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps }) {
   const ART = path.join(DATA, 'artifacts');
   fs.rmSync(ART, { recursive: true, force: true }); fs.mkdirSync(ART, { recursive: true, mode: 0o700 }); // uploads never outlive the process
-  let db = loadJson('runners.json', []); // [{ id, name, platform, arch, hash, created, lastSeen, apps }]
+  let db = loadJson('runners.json', []); // [{ id, name, platform, arch, hash, created, lastSeen, apps, spec }]
   const save = () => saveJson('runners.json', db);
   setInterval(save, 5 * 60e3).unref();
   const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
   const regTokens = new Map(); // hash -> expiry; single use
   const polling = new Map();   // runner id -> last poll time
+  const loads = new Map();     // runner id -> { ts, ...latest load }; not worth keeping across restarts
   const waiters = new Set();   // parked polls
   const active = new Map();    // job id -> { id, app, ref, runner, state, seen, canceled, tail, job, manifest }
   const isOnline = (r) => Date.now() - (polling.get(r.id) || 0) < POLL_MS + 15e3;
@@ -65,7 +67,7 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
   }
   function removeRunner(id, who) {
     const r = db.find((x) => x.id === id); if (!r) return false;
-    db = db.filter((x) => x !== r); save(); audit(who, `runner removed ${r.name}`);
+    db = db.filter((x) => x !== r); loads.delete(id); save(); audit(who, `runner removed ${r.name}`);
     for (const j of active.values()) if (j.runner === id && j.state === 'building') { say(j, '\nThe runner was removed.\n'); j.canceled = true; done(j, false); }
     for (const w of [...waiters]) if (w.id === id) w.end(401, { error: 'runner was removed' });
     return true;
@@ -96,7 +98,8 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
     audit(who, `cancel deploy ${app}`); say(j, '\nCanceled.\n'); j.canceled = true; done(j, false);
     return { status: 200, body: { ok: true } };
   }
-  const list = () => db.map(({ hash, ...r }) => ({ ...r, apps: (r.apps || []).filter(apps.get), online: isOnline(r) }));
+  const loadOf = (id) => { const l = loads.get(id); return l && Date.now() - l.ts < STATS_MAX_AGE ? l : null; };
+  const list = () => db.map(({ hash, ...r }) => ({ ...r, load: loadOf(r.id), apps: (r.apps || []).filter(apps.get), online: isOnline(r) }));
   const activeJobs = () => Object.fromEntries([...active.values()].filter((j) => j.state !== 'done').map((j) => [j.app, { id: j.id, state: j.state }]));
 
   // ---------- runner side (bearer token, no cookies) ----------
@@ -108,6 +111,7 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
   const json = async (req) => { try { const v = JSON.parse((await body(req, 1024 ** 2)).toString() || '{}'); return v && typeof v === 'object' ? v : {}; } catch (e) { if (e.status) throw e; return {}; } };
   const str = (v, n) => (typeof v === 'string' ? v.replace(/[\x00-\x1f]/g, ' ').slice(0, n) : '');
   const strList = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string').slice(0, 200) : []);
+  const num = (v, max = Number.MAX_SAFE_INTEGER) => (Number.isFinite(v) && v >= 0 ? Math.min(v, max) : null);
   const fileSha = (f) => new Promise((resolve, reject) => { const h = crypto.createHash('sha256'); fs.createReadStream(f).on('data', (d) => h.update(d)).on('end', () => resolve(h.digest('hex'))).on('error', reject); });
 
   async function handle(req, res, url, send) {
@@ -142,6 +146,14 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
       w.t = setTimeout(() => w.end(200, { job: null }), POLL_MS); waiters.add(w);
       res.on('close', () => { clearTimeout(w.t); waiters.delete(w); });
       return;
+    }
+    if (p === '/stats' && M === 'POST') {
+      const b = await json(req), s = b.spec || {}, l = b.load || {};
+      const spec = { os: str(s.os, 80), model: str(s.model, 80), cpu: str(s.cpu, 80), cores: str(s.cores, 80), gpu: str(s.gpu, 80), node: str(s.node, 20), threads: num(s.threads), memory: num(s.memory) };
+      if (JSON.stringify(spec) !== JSON.stringify(me.spec)) { me.spec = spec; save(); }
+      loads.set(me.id, { ts: Date.now(), cpu: num(l.cpu, 100), avg: (Array.isArray(l.avg) ? l.avg : []).slice(0, 3).map((v) => num(v) ?? 0), uptime: num(l.uptime), memUsed: num(l.memUsed), swapUsed: num(l.swapUsed), swapTotal: num(l.swapTotal), diskTotal: num(l.diskTotal), diskFree: num(l.diskFree) });
+      polling.set(me.id, Date.now()); // a building runner does not poll, but it is online
+      return send(res, 200, { ok: true });
     }
     if (p === '/jobs' && M === 'POST') { // "vpsdash deploy" on the runner
       const app = str((await json(req)).app, 40);

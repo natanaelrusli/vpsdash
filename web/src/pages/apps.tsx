@@ -14,14 +14,16 @@ import { PageHeader } from '@/components/page-header'
 import { useDashboard } from '@/hooks/use-dashboard'
 import { usePoll } from '@/hooks/use-poll'
 import { api } from '@/lib/api'
-import { fmtAgo, fmtB, fmtWhen } from '@/lib/format'
+import { fmtAgo, fmtB, fmtPct, fmtT, fmtWhen, toneBar, toneClass } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 type DbType = 'postgres' | 'sqlite'
 interface Db { type: DbType | null; name: string | null; port: number | null; url: string | null; overridden: boolean; size: number | null; postgres: { version: string; port: number } | null; migrate: string | null }
 interface Release { id: string; ts: number; by: string; meta: { sha: string; branch: string; subject: string; dirty: boolean } | null }
 interface App { name: string; port: number; current: string | null; path: string; state: string | null; database: DbType | null; domains: { host: string; kind: string; tls: boolean }[]; releases: Release[] }
-interface Runner { id: string; name: string; platform: string; arch: string; lastSeen: number; apps: string[]; online: boolean }
+interface Spec { os: string; model: string; cpu: string; cores: string; gpu: string; node: string; threads: number | null; memory: number | null }
+interface Load { cpu: number | null; avg: number[]; uptime: number | null; memUsed: number | null; swapUsed: number | null; swapTotal: number | null; diskTotal: number | null; diskFree: number | null }
+interface Runner { id: string; name: string; platform: string; arch: string; lastSeen: number; apps: string[]; online: boolean; spec?: Spec; load: Load | null }
 interface Data { apps: App[]; postgres: { version: string; port: number } | null; runners: Runner[]; active: Record<string, { id: string; state: 'pending' | 'building' | 'deploying' }> }
 type Result = { ok?: boolean; job?: string; error?: string }
 
@@ -41,6 +43,41 @@ function Command({ children, secret }: { children: string; secret?: string }) {
       </code>
       {secret && <Button size="icon-sm" variant="ghost" aria-label={shown ? 'Hide secret' : 'Show secret'} onClick={() => setShown(!shown)}>{shown ? <EyeOff /> : <Eye />}</Button>}
       <Button size="icon-sm" variant="ghost" aria-label="Copy" onClick={copy}><Copy /></Button>
+    </div>
+  )
+}
+
+function Meter({ label, pct, detail }: { label: string; pct: number | null; detail: string }) {
+  return (
+    <div className="min-w-0 space-y-1.5">
+      <div className="flex items-baseline justify-between gap-2 text-xs"><span className="text-muted-foreground">{label}</span><span className={cn('font-medium tabular-nums', pct != null && toneClass(pct))}>{pct == null ? '—' : fmtPct(pct)}</span></div>
+      <div role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct == null ? undefined : Math.round(pct)} className="h-1.5 overflow-hidden rounded-full bg-muted"><div className={cn('h-full rounded-full transition-[width]', toneBar(pct ?? 0))} style={{ width: `${pct ?? 0}%` }} /></div>
+      <div className="text-xs text-muted-foreground tabular-nums">{detail}</div>
+    </div>
+  )
+}
+
+/** Specs and current load of a runner's machine. Specs stay visible while it is offline. */
+function Machine({ runner: { spec, load, online } }: { runner: Runner }) {
+  if (!spec) return online ? <p className="text-xs text-muted-foreground">To see this machine’s specs and load, run <span className="font-mono">vpsdash update</span> on it.</p> : null
+  const share = (used: number | null, total: number | null) => (used == null || !total ? null : Math.min(100, (100 * used) / total))
+  const facts = [
+    ['Model', spec.model], ['System', spec.os], ['Processor', [spec.cpu, spec.cores || (spec.threads && `${spec.threads} threads`)].filter(Boolean).join(', ')],
+    ['Graphics', spec.gpu], ['Memory', spec.memory && fmtB(spec.memory)], ['Node.js', spec.node], ['Up for', load?.uptime != null && fmtT(Math.round(load.uptime))],
+  ].filter(([, v]) => v)
+  const diskUsed = load?.diskTotal != null && load.diskFree != null ? load.diskTotal - load.diskFree : null
+  return (
+    <div className="space-y-4">
+      {load && (
+        <div className="grid gap-x-6 gap-y-4 sm:grid-cols-3">
+          <Meter label="CPU" pct={load.cpu} detail={`Load ${load.avg.map((v) => v.toFixed(1)).join(', ')}${spec.threads ? ` on ${spec.threads} threads` : ''}`} />
+          <Meter label="Memory" pct={share(load.memUsed, spec.memory)} detail={`${fmtB(load.memUsed)} of ${fmtB(spec.memory)}${load.swapUsed ? `, ${fmtB(load.swapUsed)} swap` : ''}`} />
+          <Meter label="Disk" pct={share(diskUsed, load.diskTotal)} detail={`${fmtB(load.diskFree)} free of ${fmtB(load.diskTotal)}`} />
+        </div>
+      )}
+      <dl className="grid grid-cols-2 gap-x-6 gap-y-3 text-xs sm:grid-cols-3">
+        {facts.map(([k, v]) => <div key={k as string} className="min-w-0"><dt className="text-muted-foreground">{k}</dt><dd className="break-words">{v}</dd></div>)}
+      </dl>
     </div>
   )
 }
@@ -243,14 +280,17 @@ export default function Apps() {
           <h2 className="font-medium">Runners</h2>
           <Card className="gap-0 divide-y py-0">
             {data.runners.map((r) => (
-              <div key={r.id} className="flex items-center gap-3 px-5 py-3">
-                <Laptop className="size-4 shrink-0 text-muted-foreground" />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-medium">{r.name}</div>
-                  <div className="truncate text-xs text-muted-foreground">{OS[r.platform] ?? r.platform} {r.arch}{r.apps.length > 0 && `, builds ${r.apps.join(', ')}`}</div>
+              <div key={r.id} className="space-y-3 px-5 py-3">
+                <div className="flex items-center gap-3">
+                  <Laptop className="size-4 shrink-0 text-muted-foreground" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-medium">{r.name}</div>
+                    <div className="truncate text-xs text-muted-foreground">{OS[r.platform] ?? r.platform} {r.arch}{r.apps.length > 0 && `, builds ${r.apps.join(', ')}`}</div>
+                  </div>
+                  <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><span className={cn('size-1.5 rounded-full', r.online ? 'bg-emerald-500' : 'bg-muted-foreground/50')} />{r.online ? 'Online' : `Last seen ${fmtAgo(r.lastSeen)}`}</span>
+                  <Button size="icon-sm" variant="ghost" aria-label={`Remove runner ${r.name}`} onClick={() => setOpen({ kind: 'runner', runner: r })}><Trash2 className="text-red-500" /></Button>
                 </div>
-                <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><span className={cn('size-1.5 rounded-full', r.online ? 'bg-emerald-500' : 'bg-muted-foreground/50')} />{r.online ? 'Online' : `Last seen ${fmtAgo(r.lastSeen)}`}</span>
-                <Button size="icon-sm" variant="ghost" aria-label={`Remove runner ${r.name}`} onClick={() => setOpen({ kind: 'runner', runner: r })}><Trash2 className="text-red-500" /></Button>
+                <Machine runner={r} />
               </div>
             ))}
           </Card>

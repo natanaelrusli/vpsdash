@@ -6,13 +6,14 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn, spawnSync, execFileSync } = require('child_process');
+const { spawn, spawnSync, execFile, execFileSync } = require('child_process');
 
 const HOME = path.join(os.homedir(), '.vpsdash');
 const CONF = path.join(HOME, 'config.json');
 const LOG = path.join(HOME, 'runner.log');
 const LABEL = 'com.vpsdash.runner';
 const MAC = process.platform === 'darwin';
+const STATS_MS = 10e3;
 const CHUNK = 768 * 1024; // stays under nginx's default 1 MB request limit
 const FILE = 'vpsdash.json';
 
@@ -297,10 +298,63 @@ async function deploy(args) {
   console.log(`\n✔ ${cfg.app} is live${r.url ? `: ${r.url}` : ` on port ${r.port} of the server. Give it a domain in the dashboard: Services → ${cfg.app} → Domains`}`);
 }
 
+// ---------- this machine: specs and load, shown in the dashboard ----------
+/** Output of a system tool, or '' if it is missing or fails. Never blocks a build that is running. */
+const probe = (c, ...a) => new Promise((r) => { execFile(c, a, { timeout: 20e3, env: { ...process.env, LC_ALL: 'C' }, maxBuffer: 8 * 1024 ** 2 }, (e, out) => r(out || '')); });
+const readText = (f) => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
+
+async function specs() {
+  const cpus = os.cpus(), s = { cpu: cpus.length ? cpus[0].model.trim() : '', threads: cpus.length, memory: os.totalmem(), node: process.version };
+  if (!MAC) {
+    s.os = (readText('/etc/os-release').match(/^PRETTY_NAME="?([^"\n]+)/m) || [])[1] || `${os.type()} ${os.release()}`;
+    s.model = readText('/sys/class/dmi/id/product_name');
+    return s;
+  }
+  const [version, ctl, hw] = await Promise.all([probe('sw_vers', '-productVersion'), probe('/usr/sbin/sysctl', 'hw.model', 'hw.perflevel0.physicalcpu', 'hw.perflevel0.name', 'hw.perflevel1.physicalcpu', 'hw.perflevel1.name'),
+    probe('/usr/sbin/system_profiler', '-json', 'SPHardwareDataType', 'SPDisplaysDataType')]);
+  const key = (k) => (ctl.match(new RegExp(`^${k.replace(/\./g, '\\.')}: (.+)$`, 'm')) || [])[1] || '';
+  let p = {}; try { p = JSON.parse(hw); } catch {}
+  const gpu = (p.SPDisplaysDataType || [])[0] || {};
+  s.os = `macOS ${version.trim()}`.trim();
+  s.model = [((p.SPHardwareDataType || [])[0] || {}).machine_name, key('hw.model') && `(${key('hw.model')})`].filter(Boolean).join(' ');
+  s.cores = [0, 1].map((i) => [key(`hw.perflevel${i}.physicalcpu`), key(`hw.perflevel${i}.name`).toLowerCase()]).filter(([n, name]) => n && name).map((x) => x.join(' ')).join(' + ');
+  if (gpu.sppci_model) s.gpu = gpu.sppci_model + (gpu.sppci_cores ? `, ${gpu.sppci_cores} cores` : '');
+  return s;
+}
+
+const cpuTimes = () => os.cpus().reduce((t, { times }) => { for (const [k, v] of Object.entries(times)) { t.total += v; if (k === 'idle') t.idle += v; } return t; }, { idle: 0, total: 0 });
+/** Memory in use as the system's own tools count it: file caches are not "used", unlike in os.freemem() on a Mac. */
+async function memory() {
+  if (!MAC) {
+    const t = readText('/proc/meminfo'), kb = (k) => 1024 * ((t.match(new RegExp(`^${k}:\\s+(\\d+)`, 'm')) || [])[1] || 0);
+    return { memUsed: os.totalmem() - (kb('MemAvailable') || os.freemem()), swapUsed: kb('SwapTotal') - kb('SwapFree'), swapTotal: kb('SwapTotal') };
+  }
+  const [vm, sw] = await Promise.all([probe('/usr/bin/vm_stat'), probe('/usr/sbin/sysctl', '-n', 'vm.swapusage')]);
+  const page = +(vm.match(/page size of (\d+)/) || [])[1], n = (k) => +(vm.match(new RegExp(`^"?${k}"?:\\s+(\\d+)`, 'm')) || [])[1] || 0;
+  const mb = (k) => Math.round(1024 ** 2 * ((sw.match(new RegExp(`${k} = ([\\d.]+)M`)) || [])[1] || 0));
+  // Activity Monitor's "Memory Used": app memory + wired + compressed
+  const used = page ? (n('Anonymous pages') - n('Pages purgeable') + n('Pages wired down') + n('Pages occupied by compressor')) * page : os.totalmem() - os.freemem();
+  return { memUsed: used, swapUsed: mb('used'), swapTotal: mb('total') };
+}
+async function load(before) {
+  const now = cpuTimes(), span = now.total - before.total, l = { cpu: span > 0 ? 100 * (1 - (now.idle - before.idle) / span) : 0, avg: os.loadavg(), uptime: os.uptime(), ...(await memory()) };
+  try { const d = fs.statfsSync(os.homedir()); l.diskTotal = d.blocks * d.bsize; l.diskFree = d.bavail * d.bsize; } catch {}
+  return { now, l };
+}
+/** Runs next to the poll loop, so the load also arrives during a build. Trouble is not reported: the poll loop does that. */
+async function statsLoop() {
+  const spec = await specs(); let before = cpuTimes(); await sleep(1000);
+  for (;;) {
+    try { const r = await load(before); before = r.now; const conf = loadConf(); if (conf) await call(conf, 'POST', '/stats', { json: { spec, load: r.l }, timeout: 10e3 }); } catch {}
+    await sleep(STATS_MS);
+  }
+}
+
 async function runLoop() {
   let conf = needConf(), wait = 0; const say = (m) => console.log(`${new Date().toISOString()} ${m}`);
   say(`Runner "${conf.name}" waiting for deploys from ${conf.url}`);
   fs.rmSync(path.join(HOME, 'builds'), { recursive: true, force: true });
+  statsLoop().catch((e) => say(`Cannot read this machine's load: ${e.message}`));
   for (;;) {
     conf = loadConf() || die('Not registered anymore');
     try {

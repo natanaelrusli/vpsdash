@@ -36,6 +36,9 @@ Needs Node 20+ (`brew install node`) and a dashboard reachable over HTTPS.
    service on Linux). The token works once and expires after an hour.
 2. Check it with `vpsdash status`.
 
+The **Apps** page shows each runner's specs (model, processor, graphics, memory, system) and its current CPU, memory and disk use, sent every
+10 seconds, also during a build. A runner installed before this existed needs `vpsdash update` once.
+
 ### Deploy an app
 ```bash
 cd ~/code/my-app
