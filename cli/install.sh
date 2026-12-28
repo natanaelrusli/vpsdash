@@ -36,6 +36,6 @@ main() {
     echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
   fi
   echo
-  echo "Next: cd into your web app and run: vpsdash init && vpsdash deploy"
+  echo "Next: cd into your web app and run: vpsdash deploy"
 }
 main "$@"

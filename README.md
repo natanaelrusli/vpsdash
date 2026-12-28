@@ -39,10 +39,11 @@ Needs Node 20+ (`brew install node`) and a dashboard reachable over HTTPS.
 ### Deploy an app
 ```bash
 cd ~/code/my-app
-vpsdash init      # detects Node, Python or Go and writes vpsdash.json; check the commands
-vpsdash deploy    # builds this folder, uncommitted changes included, and deploys it
+vpsdash deploy
 ```
-Set secrets such as `DATABASE_URL` under **Apps → Environment** before the first deploy. After it, the app is a normal service: logs, metrics,
+This builds the folder, uncommitted changes included, and deploys it. The first time it also detects Node, Python or Go and writes
+`vpsdash.json` with the commands it will use. If the app needs secrets such as `DATABASE_URL` to start, or you want to check the commands first,
+run `vpsdash init` instead, set the secrets under **Apps → Environment**, then `vpsdash deploy`. After the first deploy, the app is a normal service: logs, metrics,
 domains with HTTPS (**Services → Domains**), backups and alerts all work.
 
 The **Deploy** button in the dashboard makes the runner build a pushed branch, tag or commit in a clean copy, without touching your working
@@ -54,7 +55,8 @@ folder. Commit and push `vpsdash.json` for this.
   "app": "shop",
   "build": "npm ci && npm run build",     // on the Mac
   "install": "npm ci --omit=dev",         // on the VPS: a Mac's node_modules does not run on Linux, so it is never uploaded
-  "release": "npx prisma migrate deploy", // on the VPS, before switching over (optional)
+  "database": "postgres",                 // or "sqlite"; leave out if the app needs none
+  "migrate": "npx prisma migrate deploy", // on the VPS, after a backup and before switching over
   "start": "npm start",                   // on the VPS; must listen on $PORT
   "health": "/",                          // must answer 2xx/3xx, or false to skip
   "persist": ["data"],                    // folders that survive deploys (SQLite, uploads)
@@ -64,11 +66,36 @@ folder. Commit and push `vpsdash.json` for this.
 The file is plain JSON; leave the comments out. `.env`, `.env.local` and `.env.*.local` are never uploaded. A git-ignored `.env.production` is
 used for the build on the Mac, for values like `VITE_*` or `NEXT_PUBLIC_*`, but not uploaded either.
 
+### Databases and migrations
+With `"database"` set, the first deploy creates a database for the app and passes its address as `$DATABASE_URL` (for SQLite also the plain path
+as `$DATABASE_PATH`). Each app gets its own PostgreSQL database and login, reachable only on the server itself. PostgreSQL has to be installed
+once: **Apps → Install PostgreSQL**. To use a database elsewhere, set your own `DATABASE_URL` under **Environment**; it always wins.
+
+`"migrate"` runs on every deploy: backup, migrate, then switch to the new version. If the backup or migration fails, the running version stays
+live. Migrations are not undone by a rollback, so keep them compatible with the previous release; to go back, restore the backup under
+**Services → Backups**. **Apps → Database** shows the address and can run the migrations by hand.
+
+`vpsdash init` recognises Prisma, Drizzle, Knex, Django, Alembic and a `db:migrate` script. New databases are backed up daily.
+
+To load existing data into PostgreSQL, open a tunnel (`ssh -L 5433:127.0.0.1:5432 you@server`) and pipe a dump through it:
+`pg_dump --no-owner --no-acl "$OLD_URL" | psql "postgresql://…@127.0.0.1:5433/…"`.
+
+### Backend services
+Anything that listens on `$PORT` works, with or without a frontend. Point `health` at a path that answers 200, since APIs often return 404 on `/`.
+```jsonc
+// Python (FastAPI)
+{ "app": "api", "install": "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt", "start": ".venv/bin/uvicorn main:app --port $PORT", "health": "/docs" }
+// Go: cross-compiled on the Mac
+{ "app": "api", "build": "CGO_ENABLED=0 GOOS=linux GOARCH=$VPSDASH_ARCH go build -o server .", "start": "./server", "health": "/healthz" }
+// Worker without a port: only checks that the process stays up
+{ "app": "worker", "build": "npm ci && npm run build", "install": "npm ci --omit=dev", "start": "node dist/worker.js", "health": false }
+```
+
 ### Commands
 | Command | |
 | --- | --- |
-| `vpsdash init [name]` | link the project in this folder and write `vpsdash.json` |
-| `vpsdash deploy` | build this folder and deploy it |
+| `vpsdash deploy [name]` | build this folder and deploy it; sets the project up the first time |
+| `vpsdash init [name]` | only set up: link this folder and write `vpsdash.json` |
 | `vpsdash apps` | list the apps on the server |
 | `vpsdash status` | connection, background agent and linked projects |
 | `vpsdash install` / `uninstall` | start or remove the background agent |
@@ -79,7 +106,7 @@ used for the build on the Mac, for values like `VITE_*` or `NEXT_PUBLIC_*`, but 
 | `vpsdash unregister` | disconnect this machine |
 
 ### Releases and rollback
-If the health check fails, the previous release comes back automatically (database changes made by `release` are not undone). The last 4
+If the health check fails, the previous release comes back automatically (migrations are not undone). The last 4
 releases are kept; switch between them under **Apps → Releases**. Apps live in `~/apps` (`appsDir` in `config.json`) and run as the systemd
 unit `vpsdash-app-<name>`.
 

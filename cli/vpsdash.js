@@ -18,8 +18,9 @@ const FILE = 'vpsdash.json';
 
 const HELP = `vpsdash: build web apps here, run them on your VPS
 
-  vpsdash init [name]        link the project in this folder and write ${FILE}
-  vpsdash deploy             build this folder (uncommitted changes included) and deploy it
+  vpsdash deploy [name]      build this folder (uncommitted changes included) and deploy it;
+                             the first time it also sets the project up
+  vpsdash init [name]        only set up: link this folder and write ${FILE}, without deploying
   vpsdash apps               list the apps on the server
 
   vpsdash run                wait for deploys started in the dashboard (foreground)
@@ -81,6 +82,7 @@ const git = (cwd, ...a) => { try { return execFileSync('git', a, { cwd, encoding
 
 function detect(dir) {
   const has = (f) => fs.existsSync(path.join(dir, f));
+  const read = (f) => { try { return fs.readFileSync(path.join(dir, f), 'utf8'); } catch { return ''; } };
   const c = { build: '', install: '', start: '', health: '/', persist: [] };
   let pkg = null; if (has('package.json')) { try { pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); } catch (e) { die(`package.json is not valid JSON: ${e.message}`); } }
   if (pkg) {
@@ -94,16 +96,30 @@ function detect(dir) {
     c.install = (s.prepare && pm === 'npm' ? 'npm pkg delete scripts.prepare && ' : '') + prod;
     if (/^next start\s*$/.test(s.start || '')) c.start = 'npx next start -H 127.0.0.1';
     else if (s.start) c.start = `${pm} ${pm === 'bun' ? 'run ' : ''}start`;
+    const deps = pkg.dependencies || {}, all = { ...pkg.devDependencies, ...deps };
+    // Migration tools are usually dev dependencies, which the server does not install: fetch the same version there.
+    const npx = (tool) => (deps[tool] ? `npx ${tool}` : `npx --yes '${tool}${/^[\^~]?\d[\w.-]*$/.test(all[tool] || '') ? '@' + all[tool] : ''}'`);
+    const schema = ['prisma/schema.prisma', 'schema.prisma'].map(read).find(Boolean), drizzle = ['ts', 'js', 'mjs'].map((e) => read(`drizzle.config.${e}`)).find(Boolean);
+    if (all.prisma && schema) {
+      c.install += ` && ${npx('prisma')} generate`;
+      if (has('prisma/migrations')) c.migrate = `${npx('prisma')} migrate deploy`;
+      const p = (schema.match(/datasource\s+\w+\s*\{[^}]*?provider\s*=\s*"(\w+)"/) || [])[1]; if (p === 'postgresql') c.database = 'postgres'; else if (p === 'sqlite') c.database = 'sqlite';
+    } else if (all['drizzle-kit'] && drizzle) {
+      c.migrate = `${npx('drizzle-kit')} migrate`; const p = (drizzle.match(/dialect\s*:\s*['"](\w+)['"]/) || [])[1]; if (p === 'postgresql') c.database = 'postgres'; else if (p === 'sqlite') c.database = 'sqlite';
+    } else if (all.knex && (has('knexfile.js') || has('knexfile.cjs') || has('knexfile.mjs'))) c.migrate = 'npx knex migrate:latest --env production';
+    else { const k = ['db:migrate', 'migrate'].find((x) => s[x] && !/\b(dev|push|reset|generate)\b/.test(s[x])); if (k) c.migrate = `${pm} run ${k}`; }
+    if (!c.database && (deps.pg || deps.postgres)) c.database = 'postgres';
   } else if (has('requirements.txt')) {
     c.install = 'python3 -m venv .venv && .venv/bin/pip install -r requirements.txt';
-    if (has('manage.py')) c.release = '.venv/bin/python manage.py migrate';
+    if (has('manage.py')) c.migrate = '.venv/bin/python manage.py migrate --noinput'; else if (has('alembic.ini')) c.migrate = '.venv/bin/alembic upgrade head';
+    if (/^(psycopg|asyncpg)/im.test(read('requirements.txt'))) c.database = 'postgres';
   } else if (has('go.mod')) { c.build = 'CGO_ENABLED=0 GOOS=linux GOARCH=$VPSDASH_ARCH go build -o server .'; c.start = './server'; }
   return c;
 }
 
 const slug = (s) => String(s).toLowerCase().replace(/^@.*\//, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '');
 
-async function init(args) {
+async function init(args, deploying = false) {
   const conf = needConf(), dir = fs.realpathSync(process.cwd()), f = path.join(dir, FILE);
   if (dir === fs.realpathSync(os.homedir()) || dir === '/') die('Run this inside your project folder.');
   let cfg, isNew = false;
@@ -111,19 +127,24 @@ async function init(args) {
   else {
     let name = args[0]; if (!name) { try { name = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).name; } catch {} }
     cfg = { app: slug(name || path.basename(dir)) || 'app', ...detect(dir) }; isNew = true;
+    if (deploying && !cfg.start) { // nothing to deploy yet, so don't create an app on the server either
+      fs.writeFileSync(f, JSON.stringify(cfg, null, 2) + '\n');
+      die(`Could not tell how to start this app. Set "start" in ${FILE} (the command that starts it on the server, listening on $PORT), then run vpsdash deploy again.`);
+    }
   }
   const r = await call(conf, 'POST', '/apps', { json: { name: cfg.app } });
   if (isNew) { fs.writeFileSync(f, JSON.stringify(cfg, null, 2) + '\n'); console.log(`Wrote ${FILE}:\n${JSON.stringify(cfg, null, 2)}\n`); }
   const c = loadConf(); c.projects = { ...c.projects, [cfg.app]: dir }; saveConf(c);
   console.log(`Linked "${cfg.app}" to ${dir}. On the server it will listen on port ${r.port} (passed as $PORT).`);
   if (!cfg.start) console.log(`\n! Set "start" in ${FILE}: the command that starts your app on the server, listening on $PORT.`);
-  if (!cfg.persist || !cfg.persist.length) console.log('\nEach deploy starts from a fresh folder. If the app writes files (SQLite, uploads), list those folders in "persist", e.g. ["data"].');
+  if (cfg.database) console.log(`\nIt gets its own ${cfg.database === 'postgres' ? 'PostgreSQL' : 'SQLite'} database on the server, passed as $DATABASE_URL. To use another one, set DATABASE_URL in its environment.${cfg.migrate ? `\nEvery deploy backs it up and runs: ${cfg.migrate}` : ''}`);
+  if (!cfg.persist || !cfg.persist.length) console.log('\nEach deploy starts from a fresh folder. If the app writes files (uploads, its own SQLite file), list those folders in "persist", e.g. ["data"].');
   if (MAC && /^\/Users\/[^/]+\/(Documents|Desktop|Downloads)(\/|$)/.test(dir)) console.log('\n! macOS keeps background programs out of Documents, Desktop and Downloads. "vpsdash deploy" works here, but deploys started from the dashboard need the project elsewhere (e.g. ~/code) or Full Disk Access for node.');
-  console.log(`\nProduction environment variables (DATABASE_URL etc.): set them in the dashboard under Apps → ${cfg.app} → Environment.\nThen run: vpsdash deploy`);
+  console.log(`\nProduction environment variables (DATABASE_URL etc.): set them in the dashboard under Apps → ${cfg.app} → Environment.${deploying ? '\n' : '\nThen run: vpsdash deploy'}`);
 }
 
 function readProject(dir) {
-  let c; try { c = JSON.parse(fs.readFileSync(path.join(dir, FILE), 'utf8')); } catch (e) { die(e.code === 'ENOENT' ? `No ${FILE} found. Run "vpsdash init" in the project folder, and commit the file if you deploy from the dashboard.` : `${FILE} is not valid JSON: ${e.message}`); }
+  let c; try { c = JSON.parse(fs.readFileSync(path.join(dir, FILE), 'utf8')); } catch (e) { die(e.code === 'ENOENT' ? `No ${FILE} found. Run "vpsdash deploy" in the project folder once, and commit the file if you deploy from the dashboard.` : `${FILE} is not valid JSON: ${e.message}`); }
   if (!c.app || c.app !== slug(c.app)) die(`"app" in ${FILE} must be lowercase letters, digits and dashes`);
   for (const k of ['exclude', 'persist']) if (c[k] !== undefined && !(Array.isArray(c[k]) && c[k].every((x) => typeof x === 'string'))) die(`"${k}" in ${FILE} must be a list of paths`);
   return c;
@@ -237,11 +258,12 @@ async function build(conf, job, dir, ref, echo) {
     if (meta.sha) d.log(`${job.app} ${meta.branch}@${meta.sha} ${meta.subject}${meta.dirty ? ' (with uncommitted changes)' : ''}\n`);
     const cfg = readProject(stage); if (cfg.app !== job.app) die(`${FILE} is for "${cfg.app}", not "${job.app}"`);
     if (!cfg.start) die(`Set "start" in ${FILE}: the command that starts your app on the server, listening on $PORT.`);
+    if (cfg.database) { const { problem } = await retry(() => call(conf, 'GET', `/database?app=${job.app}&type=${encodeURIComponent(cfg.database)}`)); if (problem) die(problem); }
     const secret = copyEnvFiles(dir, stage);
     if (cfg.build) await d.sh(cfg.build, stage, { VPSDASH: '1', VPSDASH_ARCH: server.arch === 'x64' ? 'amd64' : server.arch });
     const sha256 = await upload(d, pack(d, stage, [...(cfg.exclude || []), ...secret], server));
     await d.flush(); d.check();
-    const manifest = { install: cfg.install || '', release: cfg.release || '', start: cfg.start, health: cfg.health === undefined ? '/' : cfg.health, persist: cfg.persist || [] };
+    const manifest = { install: cfg.install || '', database: cfg.database || '', migrate: cfg.migrate || '', release: cfg.release || '', start: cfg.start, health: cfg.health === undefined ? '/' : cfg.health, persist: cfg.persist || [] };
     await retry(() => call(conf, 'POST', `/jobs/${job.id}/finish`, { json: { ok: true, sha256, manifest, meta }, timeout: 120e3 }));
   } catch (e) {
     clearInterval(d.beat); await d.flush();
@@ -262,9 +284,12 @@ async function follow(conf, job) {
   }
 }
 
-async function deploy() {
-  const conf = needConf(), dir = fs.realpathSync(process.cwd()), cfg = readProject(dir);
-  if (!conf.projects || conf.projects[cfg.app] !== dir) await init([]);
+async function deploy(args) {
+  const conf = needConf(), dir = fs.realpathSync(process.cwd());
+  const known = fs.existsSync(path.join(dir, FILE)) && readProject(dir).app;
+  if (known && args[0] && args[0] !== known) die(`This folder is already set up as "${known}". To rename it, change "app" in ${FILE}.`);
+  if (!known || !conf.projects || conf.projects[known] !== dir) await init(args, true);
+  const cfg = readProject(dir);
   const job = await call(conf, 'POST', '/jobs', { json: { app: cfg.app } });
   await build(conf, job, dir, null, true);
   const r = await follow(conf, job);
@@ -338,11 +363,11 @@ const running = () => (MAC ? /state = running/.test(cmd('launchctl', 'print', `$
 // ---------- other commands ----------
 async function status() {
   const c = needConf(); const w = await call(c, 'GET', '/whoami').catch((e) => ({ error: e.message }));
-  console.log(`Dashboard   ${c.url} ${w.error ? `(${w.error})` : `(connected to ${w.server})`}\nRunner      ${c.name}, ${running() ? 'running in the background' : 'not running in the background (vpsdash install)'}\nProjects${Object.keys(c.projects || {}).length ? '' : '    none, run "vpsdash init" in a project'}`);
+  console.log(`Dashboard   ${c.url} ${w.error ? `(${w.error})` : `(connected to ${w.server})`}\nRunner      ${c.name}, ${running() ? 'running in the background' : 'not running in the background (vpsdash install)'}\nProjects${Object.keys(c.projects || {}).length ? '' : '    none, run "vpsdash deploy" in a project'}`);
   for (const [n, d] of Object.entries(c.projects || {})) console.log(`  ${n}  ${d}${fs.existsSync(d) ? '' : '  (missing)'}`);
 }
 async function listApps() {
-  const { apps } = await call(needConf(), 'GET', '/apps'); if (!apps.length) return console.log('No apps yet. Run "vpsdash init" in a project.');
+  const { apps } = await call(needConf(), 'GET', '/apps'); if (!apps.length) return console.log('No apps yet. Run "vpsdash deploy" in a project.');
   for (const a of apps) console.log(`${a.name.padEnd(24)} ${(a.state || 'not deployed').padEnd(13)} ${a.url || 'port ' + a.port}${a.current && a.current.meta && a.current.meta.sha ? `  ${a.current.meta.sha} ${a.current.meta.subject}` : ''}`);
 }
 async function setUrl(args) { const c = needConf(), url = cleanUrl(args[0], args.includes('--insecure')); await call({ ...c, url }, 'GET', '/whoami'); saveConf({ ...c, url }); console.log(`Now using ${url}`); }

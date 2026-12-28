@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router'
 import { toast } from 'sonner'
-import { Copy, ExternalLink, KeyRound, Laptop, Loader2, Package, Plus, Rocket, ScrollText, Trash2, Undo2, X } from 'lucide-react'
+import { Copy, Database, DatabaseZap, ExternalLink, Eye, EyeOff, KeyRound, Laptop, Loader2, Package, Plus, Rocket, ScrollText, Trash2, Undo2, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -14,25 +14,33 @@ import { PageHeader } from '@/components/page-header'
 import { useDashboard } from '@/hooks/use-dashboard'
 import { usePoll } from '@/hooks/use-poll'
 import { api } from '@/lib/api'
-import { fmtAgo, fmtWhen } from '@/lib/format'
+import { fmtAgo, fmtB, fmtWhen } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
+type DbType = 'postgres' | 'sqlite'
+interface Db { type: DbType | null; name: string | null; port: number | null; url: string | null; overridden: boolean; size: number | null; postgres: { version: string; port: number } | null; migrate: string | null }
 interface Release { id: string; ts: number; by: string; meta: { sha: string; branch: string; subject: string; dirty: boolean } | null }
-interface App { name: string; port: number; current: string | null; path: string; state: string | null; domains: { host: string; kind: string; tls: boolean }[]; releases: Release[] }
+interface App { name: string; port: number; current: string | null; path: string; state: string | null; database: DbType | null; domains: { host: string; kind: string; tls: boolean }[]; releases: Release[] }
 interface Runner { id: string; name: string; platform: string; arch: string; lastSeen: number; apps: string[]; online: boolean }
-interface Data { apps: App[]; runners: Runner[]; active: Record<string, { id: string; state: 'pending' | 'building' | 'deploying' }> }
+interface Data { apps: App[]; postgres: { version: string; port: number } | null; runners: Runner[]; active: Record<string, { id: string; state: 'pending' | 'building' | 'deploying' }> }
 type Result = { ok?: boolean; job?: string; error?: string }
 
 const post = (path: string, body: unknown = {}) => api<Result>(path, { method: 'POST', body: JSON.stringify(body) }).then((r) => r.data, () => ({ error: 'Request failed' }) as Result)
 const OS: Record<string, string> = { darwin: 'macOS', linux: 'Linux' }
 const STEP = { pending: 'Waiting for runner', building: 'Building', deploying: 'Going live' }
 
-function Command({ children }: { children: string }) {
+/** A command to copy. `secret` is the part of it to keep off the screen; Copy always copies the real thing. */
+function Command({ children, secret }: { children: string; secret?: string }) {
+  const [shown, setShown] = useState(false)
   const copy = async () => { try { await navigator.clipboard.writeText(children); toast.success('Copied to clipboard') } catch { toast.error('Copy failed') } }
   return (
     <div className="flex items-start gap-2 rounded-lg bg-muted/60 p-3">
-      <code className="min-w-0 flex-1 font-mono text-xs leading-relaxed break-all">{children}</code>
-      <Button size="icon-sm" variant="ghost" aria-label="Copy command" onClick={copy}><Copy /></Button>
+      <code className="min-w-0 flex-1 font-mono text-xs leading-relaxed break-all">
+        {/* placeholder characters under the blur, so a screenshot can't be sharpened back into the token */}
+        {secret && !shown ? <>{children.split(secret)[0]}<span aria-label="hidden" className="blur-[4px] select-none">{'•'.repeat(secret.length)}</span>{children.split(secret)[1]}</> : children}
+      </code>
+      {secret && <Button size="icon-sm" variant="ghost" aria-label={shown ? 'Hide secret' : 'Show secret'} onClick={() => setShown(!shown)}>{shown ? <EyeOff /> : <Eye />}</Button>}
+      <Button size="icon-sm" variant="ghost" aria-label="Copy" onClick={copy}><Copy /></Button>
     </div>
   )
 }
@@ -50,10 +58,10 @@ function AddRunner({ open, onClose, runners }: { open: boolean; onClose: () => v
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="sm:max-w-xl">
         <DialogHeader><DialogTitle>Add a runner</DialogTitle><DialogDescription>Run this in a terminal on the machine that should build your apps, such as your Mac. It needs Node.js 20 or newer.</DialogDescription></DialogHeader>
-        {token ? <Command>{`curl -fsSL ${url}/cli/install.sh | sh -s -- --url ${url} --token ${token}`}</Command> : <Skeleton className="h-16 rounded-lg" />}
+        {token ? <Command secret={token}>{`curl -fsSL ${url}/cli/install.sh | sh -s -- --url ${url} --token ${token}`}</Command> : <Skeleton className="h-16 rounded-lg" />}
         <p className="text-xs text-muted-foreground">The token works once and expires in an hour. A registered runner can deploy code to this server, so only add machines you trust.</p>
         <p className="text-sm">Then, in your project folder:</p>
-        <Command>vpsdash init && vpsdash deploy</Command>
+        <Command>vpsdash deploy</Command>
         <DialogFooter className="items-center sm:justify-between">
           <span role="status" className="flex items-center gap-2 text-sm text-muted-foreground">{joined ? <span className="font-medium text-emerald-500">{joined.name} is connected</span> : <><Loader2 className="size-3.5 animate-spin" />Waiting for the runner…</>}</span>
           <Button variant={joined ? 'default' : 'outline'} onClick={onClose}>{joined ? 'Done' : 'Close'}</Button>
@@ -104,6 +112,40 @@ function EnvDialog({ app, onClose }: { app: App; onClose: () => void }) {
   )
 }
 
+function DatabaseDialog({ app, onClose, onStarted }: { app: App; onClose: () => void; onStarted: (job: string) => void }) {
+  const { data: d, error, reload } = usePoll<Db>(`/api/apps/${app.name}/database`); const [busy, setBusy] = useState(false)
+  async function add(type: DbType) { setBusy(true); const r = await post(`/api/apps/${app.name}/database`, { type }); setBusy(false); if (r.ok) { toast.success('Database created'); reload() } else toast.error(r.error || 'Could not create the database') }
+  async function migrate() { setBusy(true); const r = await post(`/api/apps/${app.name}/migrate`); setBusy(false); if (r.job) { onStarted(r.job); onClose() } else toast.error(r.error || 'Could not start') }
+  const password = d?.url?.match(/:([0-9a-f]{20,})@/)?.[1]
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-xl">
+        <DialogHeader><DialogTitle>Database of {app.name}</DialogTitle><DialogDescription>{d?.type ? <>{d.type === 'postgres' ? 'PostgreSQL' : 'SQLite'} on this server{d.size != null && `, ${fmtB(d.size)}`}. The app gets the address as <span className="font-mono">DATABASE_URL</span>.</> : 'Give this app a database on this server. The address is passed to it as DATABASE_URL.'}</DialogDescription></DialogHeader>
+        {error && <p className="text-sm text-red-500">{error}</p>}
+        {!d ? !error && <Skeleton className="h-16 rounded-lg" /> : d.type ? (
+          <>
+            {d.url && <Command secret={password}>{d.url}</Command>}
+            {d.overridden && <p className="text-sm text-amber-500">Not used right now: DATABASE_URL in the app’s environment overrides it.</p>}
+            {d.type === 'postgres' && <p className="text-xs text-muted-foreground">Only reachable on the server itself. From your Mac, open a tunnel with <span className="font-mono">ssh -L 5433:127.0.0.1:{d.port} you@server</span> and use port 5433.</p>}
+            <p className="text-sm text-muted-foreground">{d.migrate ? <>Every deploy takes a backup, then runs <span className="font-mono text-foreground">{d.migrate}</span>.</> : <>No migrations set. Add a <span className="font-mono">"migrate"</span> command to vpsdash.json to run them on every deploy.</>}</p>
+          </>
+        ) : (
+          <div className="space-y-2 text-sm">
+            {d.overridden && <p className="text-muted-foreground">This app uses the DATABASE_URL from its environment. Remove that first to use a database here.</p>}
+            <div className="flex flex-wrap gap-2">
+              <Button disabled={busy || d.overridden || !d.postgres} onClick={() => add('postgres')}><Database />PostgreSQL</Button>
+              <Button variant="outline" disabled={busy || d.overridden} onClick={() => add('sqlite')}><Database />SQLite</Button>
+            </div>
+            {!d.postgres && <p className="text-xs text-muted-foreground">PostgreSQL isn’t installed yet. Install it at the bottom of the Apps page.</p>}
+            {app.current && <p className="text-xs text-muted-foreground">Restart the app afterwards so it sees the new address.</p>}
+          </div>
+        )}
+        <DialogFooter><Button variant="outline" onClick={onClose}>Close</Button>{d?.migrate && <Button disabled={busy} onClick={migrate}>{busy ? <Loader2 className="animate-spin" /> : <DatabaseZap />}Back up and migrate now</Button>}</DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 function ReleasesDialog({ app, onClose, onStarted }: { app: App; onClose: () => void; onStarted: (job: string) => void }) {
   async function go(release: string) { const r = await post(`/api/apps/${app.name}/rollback`, { release }); if (r.job) { onStarted(r.job); onClose() } else toast.error(r.error || 'Rollback failed') }
   return (
@@ -140,13 +182,14 @@ function ConfirmDelete({ title, name, children, onClose, onConfirm }: { title: s
   )
 }
 
-type Open = { kind: 'deploy' | 'env' | 'releases' | 'delete'; app: string } | { kind: 'runner'; runner: Runner } | null
+type Open = { kind: 'deploy' | 'env' | 'database' | 'releases' | 'delete'; app: string } | { kind: 'runner'; runner: Runner } | null
 
 export default function Apps() {
   const { data, error, reload } = usePoll<Data>('/api/apps', 3000)
   const { refresh } = useDashboard(); const nav = useNavigate()
   const [adding, setAdding] = useState(false); const [job, setJob] = useState<string | null>(null); const [open, setOpen] = useState<Open>(null)
   const close = () => { setOpen(null); reload() }
+  async function installPg() { const r = await post('/api/postgres/install'); if (r.job) setJob(r.job); else toast.error(r.error || 'Could not start') }
   const app = open && open.kind !== 'runner' ? data?.apps.find((a) => a.name === open.app) : undefined
   async function cancel(name: string) { const r = await post(`/api/apps/${name}/cancel`); if (r.ok) toast.success('Canceled'); else toast.error(r.error || 'Cancel failed'); reload() }
 
@@ -158,7 +201,7 @@ export default function Apps() {
         : !data.apps.length ? (
           <Card className="items-center gap-2 px-5 py-12 text-center">
             <Package className="size-8 text-muted-foreground" /><div className="font-medium">No apps yet</div>
-            <div className="max-w-md text-sm text-muted-foreground">{data.runners.length ? <>In your project folder on {data.runners[0].name}, run <span className="font-mono">vpsdash init && vpsdash deploy</span>.</> : 'Add your Mac as a runner to get started.'}</div>
+            <div className="max-w-md text-sm text-muted-foreground">{data.runners.length ? <>In your project folder on {data.runners[0].name}, run <span className="font-mono">vpsdash deploy</span>.</> : 'Add your Mac as a runner to get started.'}</div>
             {!data.runners.length && <Button className="mt-2" onClick={() => setAdding(true)}><Plus />Add runner</Button>}
           </Card>
         ) : (
@@ -179,12 +222,13 @@ export default function Apps() {
                       : <Badge variant="secondary" className={cn(a.state === 'active' ? 'bg-emerald-500/15 text-emerald-500' : a.current && 'bg-red-500/15 text-red-500')}>{!a.current ? 'Not deployed' : a.state === 'active' ? 'Running' : a.state}</Badge>}
                   </div>
                   <div className="truncate text-xs text-muted-foreground">
-                    {cur ? <>{cur.meta?.sha && <span className="font-mono">{cur.meta.sha}{cur.meta.dirty && '*'} </span>}{cur.meta?.subject} · {fmtAgo(cur.ts)}</> : <>Run <span className="font-mono">vpsdash deploy</span> in the project folder.</>}
+                    {cur ? <>{cur.meta?.sha && <span className="font-mono">{cur.meta.sha}{cur.meta.dirty && '*'} </span>}{cur.meta?.subject ? `${cur.meta.subject} · ` : 'Deployed '}{fmtAgo(cur.ts)}</> : <>Run <span className="font-mono">vpsdash deploy</span> in the project folder.</>}
                   </div>
                   <div className="mt-auto flex flex-wrap items-center gap-1.5 border-t pt-3">
                     {act ? <><Button size="sm" variant="outline" onClick={() => setJob(act.id)}><ScrollText />Follow</Button>{act.state !== 'deploying' && <Button size="sm" variant="outline" onClick={() => cancel(a.name)}><X />Cancel</Button>}</>
                       : <Button size="sm" disabled={!online} title={online ? undefined : linked.length ? `${linked.map((r) => r.name).join(', ')} is offline` : 'No runner has this project linked'} onClick={() => setOpen({ kind: 'deploy', app: a.name })}><Rocket />{online ? 'Deploy' : 'Runner offline'}</Button>}
                     <Button size="sm" variant="outline" onClick={() => setOpen({ kind: 'env', app: a.name })}><KeyRound />Environment</Button>
+                    <Button size="sm" variant="outline" onClick={() => setOpen({ kind: 'database', app: a.name })}><Database />Database</Button>
                     {a.releases.length > 0 && <Button size="sm" variant="outline" onClick={() => setOpen({ kind: 'releases', app: a.name })}><Undo2 />Releases</Button>}
                     {a.current && !host && <Button size="sm" variant="outline" onClick={() => nav('/services')}>Add domain</Button>}
                     <Button size="icon-sm" variant="ghost" className="ml-auto" aria-label={`Delete ${a.name}`} onClick={() => setOpen({ kind: 'delete', app: a.name })}><Trash2 className="text-red-500" /></Button>
@@ -212,11 +256,25 @@ export default function Apps() {
           </Card>
         </div>
       )}
+      {data && (
+        <div className="space-y-2">
+          <h2 className="font-medium">Database server</h2>
+          <Card className="flex-row flex-wrap items-center gap-3 px-5 py-3">
+            <Database className="size-4 shrink-0 text-muted-foreground" />
+            <div className="min-w-0 flex-1 basis-56">
+              <div className="text-sm font-medium">PostgreSQL{data.postgres && ` ${data.postgres.version}`}</div>
+              <div className="text-xs text-muted-foreground">{data.postgres ? 'Running. Each app gets its own database and login.' : 'Not installed. Apps can use SQLite without it.'}</div>
+            </div>
+            {!data.postgres && <Button size="sm" variant="outline" onClick={installPg}>Install PostgreSQL</Button>}
+          </Card>
+        </div>
+      )}
       <AddRunner open={adding} onClose={() => setAdding(false)} runners={data?.runners ?? []} />
       {app && open?.kind === 'deploy' && <DeployDialog app={app} onClose={close} onStarted={setJob} />}
       {app && open?.kind === 'env' && <EnvDialog app={app} onClose={close} />}
+      {app && open?.kind === 'database' && <DatabaseDialog app={app} onClose={close} onStarted={setJob} />}
       {app && open?.kind === 'releases' && <ReleasesDialog app={app} onClose={close} onStarted={setJob} />}
-      {app && open?.kind === 'delete' && <ConfirmDelete title={`Delete ${app.name}?`} name={app.name} onClose={() => { close(); refresh() }} onConfirm={(confirm) => post(`/api/apps/${app.name}/delete`, { confirm })}>Stops the app and permanently removes <span className="font-mono">{app.path}</span>, including its environment and stored files.</ConfirmDelete>}
+      {app && open?.kind === 'delete' && <ConfirmDelete title={`Delete ${app.name}?`} name={app.name} onClose={() => { close(); refresh() }} onConfirm={(confirm) => post(`/api/apps/${app.name}/delete`, { confirm })}>Stops the app and permanently removes <span className="font-mono">{app.path}</span>, including its environment and stored files{app.database && ', and its database'}. Existing backups are kept.</ConfirmDelete>}
       {open?.kind === 'runner' && <ConfirmDelete title={`Remove ${open.runner.name}?`} name={open.runner.name} onClose={close} onConfirm={() => post(`/api/runners/${open.runner.id}/delete`)}>It can no longer deploy to this server. Apps that are already running stay up.</ConfirmDelete>}
       <JobDialog jobId={job} onClose={() => setJob(null)} onFinished={() => { reload(); refresh() }} />
     </section>

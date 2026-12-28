@@ -19,9 +19,9 @@ const KEEP = 4;
 const FIRST_PORT = 4200;
 const HEALTH_MS = 60e3;
 
-module.exports = function apps({ conf, run, loadJson, saveJson, persistConf, audit, busy, probe, makeBackup, pushAlert, doms, byName }) {
+module.exports = function apps({ conf, run, loadJson, saveJson, persistConf, audit, busy, probe, makeBackup, pushAlert, doms, byName, databases }) {
   const ROOT = (conf.appsDir || path.join(process.env.HOME, 'apps')).replace(/\/$/, '');
-  let db = loadJson('apps.json', []); // [{ name, port, created, current, releases: [{ id, ts, by, meta, manifest }] }]
+  let db = loadJson('apps.json', []); // [{ name, port, created, current, db, releases: [{ id, ts, by, meta, manifest }] }]
   const save = () => saveJson('apps.json', db);
   const get = (name) => db.find((a) => a.name === name) || null;
   const unitOf = (a) => `vpsdash-app-${a.name}`;
@@ -54,7 +54,7 @@ module.exports = function apps({ conf, run, loadJson, saveJson, persistConf, aud
   // ---------- environment ----------
   const envFile = (a) => path.join(sharedDir(a), '.env');
   const readEnv = (a) => { try { return fs.readFileSync(envFile(a), 'utf8'); } catch { return ''; } };
-  const envOf = (a) => ({ ...util.parseEnv(readEnv(a)), PORT: String(a.port) });
+  const envOf = (a) => ({ ...databases.env(a.db), ...util.parseEnv(readEnv(a)), PORT: String(a.port) }); // your own DATABASE_URL wins
   // systemd reads quotes and comments differently from dotenv, so it gets a normalised copy.
   function writeUnitEnv(a) {
     const q = (v) => `"${v.replace(/[\\"$`]/g, '\\$&')}"`;
@@ -75,8 +75,9 @@ module.exports = function apps({ conf, run, loadJson, saveJson, persistConf, aud
   /** Checks the deploy settings a runner sent along (from vpsdash.json). Returns an error or null. */
   function checkManifest(m) {
     if (!m || typeof m !== 'object') return 'missing settings';
-    for (const k of ['install', 'release', 'start']) if (m[k] != null && (typeof m[k] !== 'string' || m[k].length > 4000)) return `"${k}" must be a command`;
+    for (const k of ['install', 'migrate', 'release', 'start']) if (m[k] != null && (typeof m[k] !== 'string' || m[k].length > 4000)) return `"${k}" must be a command`;
     if (!m.start || !m.start.trim()) return '"start" is missing in vpsdash.json: the command that starts the app on the server';
+    if (m.database && !databases.TYPES.includes(m.database)) return `"database" must be one of: ${databases.TYPES.join(', ')}`;
     if (m.health !== false && (typeof m.health !== 'string' || !/^\/[^\s]*$/.test(m.health))) return '"health" must be a path like "/" or false';
     if (!Array.isArray(m.persist) || m.persist.some((p) => typeof p !== 'string' || !PERSIST_RE.test(p) || p.split('/').some((x) => x === '..' || x === '.') || p === '.env')) return '"persist" must list relative paths, e.g. ["data"]';
     return null;
@@ -92,6 +93,65 @@ module.exports = function apps({ conf, run, loadJson, saveJson, persistConf, aud
       p.on('close', (code) => { clearTimeout(t); resolve(code === 0); });
     });
   }
+
+  // ---------- database ----------
+  const ownDb = (a) => 'DATABASE_URL' in util.parseEnv(readEnv(a));
+  /** Why a deploy that wants this kind of database would fail, or null. Asked by the runner before it builds. */
+  async function databaseProblem(name, type) {
+    const a = get(name); if (!a) return 'unknown app';
+    if (a.db && a.db.type !== type) return `${name} already has a ${a.db.type} database, but vpsdash.json asks for ${type}`;
+    if (a.db || type !== 'postgres' || ownDb(a) || await databases.postgres()) return null;
+    return `vpsdash.json asks for a PostgreSQL database, but the server has no PostgreSQL. ${databases.INSTALL}. To use a database elsewhere, set DATABASE_URL under Apps → ${name} → Environment`;
+  }
+  async function ensureDb(a, type, log) {
+    if (!a.db && ownDb(a)) return log('Using the DATABASE_URL from the environment settings\n');
+    const problem = await databaseProblem(a.name, type); if (problem) throw new Error(problem);
+    if (a.db) return;
+    a.db = await databases.provision(type, a.name, sharedDir(a)); save(); writeUnitEnv(a);
+    log(`Created a ${type === 'postgres' ? `PostgreSQL database ${a.db.name}` : 'SQLite database'}; the app gets it as $DATABASE_URL\n`);
+  }
+  const addDatabase = (name, type, who) => {
+    const a = get(name); if (!a) return fail(404, 'unknown app');
+    if (!databases.TYPES.includes(type)) return fail(400, 'unknown database type');
+    if (a.db) return fail(409, 'This app already has a database');
+    if (ownDb(a)) return fail(409, 'Remove DATABASE_URL from the environment first; it would override the new database');
+    if (busy.has(name)) return fail(409, 'another action is running for this app');
+    audit(who, `app database ${name} ${type}`);
+    return exclusive(name, () => {}, async () => {
+      try { await ensureDb(a, type, () => {}); } catch (e) { return fail(400, e.message); }
+      const s = byName(name); if (s) { backupDb(a, s); persistConf(); }
+      return { status: 200, body: { ok: true } };
+    });
+  };
+  /** Back up a new database by default, unless this service already has backups set up. Done once, so it can be turned off. */
+  function backupDb(a, s) {
+    if (!a.db || a.db.backupSet || (a.db.type === 'sqlite' && !fs.existsSync(a.db.path))) return;
+    a.db.backupSet = true; save();
+    if (!s.backup) s.backup = a.db.type === 'postgres' ? { type: 'postgres', path: a.db.name, keep: 20 } : { type: 'sqlite', path: a.db.path, keep: 20 };
+  }
+  async function databaseInfo(name) {
+    const a = get(name); if (!a) return null;
+    const pg = await databases.postgres(), rel = a.releases.find((r) => r.id === a.current), m = rel && rel.manifest;
+    return { type: a.db ? a.db.type : null, name: a.db ? a.db.name || a.db.path : null, port: a.db ? a.db.port || null : null, url: databases.env(a.db).DATABASE_URL || null, overridden: ownDb(a), size: a.db ? await databases.size(a.db) : null, postgres: pg, migrate: (m && m.migrate) || null };
+  }
+  /** Backup, then the migrations of the given release. The app keeps running on its current version meanwhile. */
+  async function backupAndMigrate(a, manifest, dir, log) {
+    const s = byName(a.name); let b = null;
+    if (s && s.backup) {
+      b = await makeBackup(s, 'pre-deploy');
+      if (!b.ok) { log(`\n✘ Backup failed (${b.error}). Nothing was migrated.\n`); return false; }
+      log(`Backup: ${b.file}\n`);
+    }
+    for (const k of ['migrate', 'release']) if (manifest[k] && !await shell(manifest[k], dir, envOf(a), log)) {
+      log(`\n✘ "${k}" failed. The running version was not switched, but the database may be partly migrated.${b ? ` The backup ${b.file} is under Services → ${a.name} → Backups.` : ''}\n`); return false;
+    }
+    return true;
+  }
+  const migrate = (name, log) => exclusive(name, log, async () => {
+    const a = get(name), rel = a && a.releases.find((r) => r.id === a.current);
+    if (!rel || !rel.manifest.migrate) { log('The live release has no "migrate" command in vpsdash.json.\n'); return false; }
+    return backupAndMigrate(a, { migrate: rel.manifest.migrate }, relDir(a, rel.id), log);
+  });
 
   function linkShared(a, dir, manifest) {
     const link = (rel, target) => { fs.rmSync(path.join(dir, rel), { recursive: true, force: true }); fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); fs.symlinkSync(target, path.join(dir, rel)); };
@@ -151,7 +211,7 @@ WantedBy=multi-user.target
     const show = async () => Object.fromEntries((await run('systemctl', ['show', unitOf(a), '-p', 'ActiveState,NRestarts'])).stdout.trim().split('\n').map((l) => l.split('=')));
     const url = healthUrl(a, rel.manifest), base = +(await show()).NRestarts || 0, t0 = Date.now();
     log(url ? `Waiting for ${url}\n` : 'No health check configured; watching the process for 8s\n');
-    let last = 'no answer';
+    let last = 'no answer', refused = 0;
     while (Date.now() - t0 < HEALTH_MS) {
       await new Promise((res) => setTimeout(res, 1500));
       const s = await show();
@@ -159,6 +219,9 @@ WantedBy=multi-user.target
       if (!url) { if (Date.now() - t0 > 8000) return s.ActiveState === 'active' && (+s.NRestarts || 0) === base ? null : `systemd reports it as ${s.ActiveState}`; continue; }
       const h = await probe(url);
       if (h.status >= 200 && h.status < 400 && s.ActiveState === 'active') { log(`Healthy: HTTP ${h.status} in ${h.ms} ms\n`); return null; }
+      if (h.status >= 400 && h.status < 500) { // it is up, just not on this path: no point in waiting a minute
+        if (++refused >= 5) return `the app is running, but ${rel.manifest.health} answers HTTP ${h.status}. Set "health" in vpsdash.json to a path that answers 200, or to false`;
+      } else refused = 0;
       last = h.status ? `HTTP ${h.status}` : 'no answer';
     }
     return `health check failed after ${HEALTH_MS / 1000}s (${last}). The app must listen on $PORT (${a.port}) and "health" in vpsdash.json must return 2xx or 3xx`;
@@ -168,6 +231,7 @@ WantedBy=multi-user.target
     let s = byName(a.name);
     if (!s) { s = { name: a.name, label: a.name, unit: unitOf(a), group: 'apps', actions: ['restart', 'start', 'stop'], port: a.port }; conf.services.push(s); }
     const url = healthUrl(a, rel.manifest); if (url) s.health = url; else delete s.health;
+    backupDb(a, s);
     persistConf();
   }
 
@@ -182,7 +246,7 @@ WantedBy=multi-user.target
     if (j.stdout.trim()) log(`--- app log ---\n${j.stdout.trim()}\n---------------\n`);
     if (prev && prev.id !== rel.id) {
       log(`\nGoing back to release ${prev.id}\n`);
-      const e2 = await bringUp(a, prev, log); log(e2 ? `✘ The previous release did not come up either: ${e2}\n` : 'The previous release is live again. Database changes made by "release" are not undone.\n');
+      const e2 = await bringUp(a, prev, log); log(e2 ? `✘ The previous release did not come up either: ${e2}\n` : 'The previous release is live again. Database migrations are not undone.\n');
     } else if (!prev) {
       await sudo('systemctl', 'disable', '--now', unitOf(a)); fs.rmSync(path.join(dirOf(a), 'current'), { force: true });
       await sudo('rm', '-f', `/etc/systemd/system/${unitOf(a)}.service`); await sudo('systemctl', 'daemon-reload');
@@ -208,15 +272,10 @@ WantedBy=multi-user.target
       const x = await run('tar', ['-xzf', artifact, '-C', dir, '--no-same-owner', '--warning=no-unknown-keyword'], { timeout: 10 * 60e3 });
       if (!x.ok) { log(`Could not unpack: ${x.stderr.slice(-500)}\n`); return false; }
       fs.writeFileSync(path.join(dir, '.vpsdash-start'), manifest.start + '\n');
+      if (manifest.database) await ensureDb(a, manifest.database, log);
       linkShared(a, dir, manifest);
       if (manifest.install && !await shell(manifest.install, dir, envOf(a), log)) { log('\n✘ "install" failed. The running version was not touched.\n'); return false; }
-      const s = byName(name);
-      if (s && s.backup) {
-        const b = await makeBackup(s, 'pre-deploy');
-        if (!b.ok) { log(`\n✘ Pre-deploy backup failed (${b.error}). The running version was not touched.\n`); return false; }
-        log(`Backup before deploy: ${b.file}\n`);
-      }
-      if (manifest.release && !await shell(manifest.release, dir, envOf(a), log)) { log('\n✘ "release" failed. The running version was not touched.\n'); return false; }
+      if (!await backupAndMigrate(a, manifest, dir, log)) return false;
       ok = await activate(a, rel, log);
       if (ok) {
         a.releases.push(rel);
@@ -246,6 +305,7 @@ WantedBy=multi-user.target
         const r = await sudo('systemctl', 'disable', '--now', unitOf(a)); if (!r.ok) return fail(500, r.stderr.trim());
         await sudo('rm', '-f', `/etc/systemd/system/${unitOf(a)}.service`); await sudo('systemctl', 'daemon-reload');
       }
+      if (a.db) { try { await databases.drop(a.db); } catch (e) { return fail(500, `The app was stopped, but its database could not be deleted: ${e.message}`); } }
       const i = conf.services.findIndex((s) => s.name === name); if (i >= 0) { conf.services.splice(i, 1); persistConf(); }
       fs.rmSync(dirOf(a), { recursive: true, force: true });
       db = db.filter((x) => x !== a); save();
@@ -256,11 +316,11 @@ WantedBy=multi-user.target
   const list = () => Promise.all(db.map(async (a) => ({
     name: a.name, port: a.port, created: a.created, current: a.current, path: dirOf(a),
     state: a.current ? (await run('systemctl', ['is-active', unitOf(a)])).stdout.trim() : null,
-    domains: doms.summary(a.name),
+    domains: doms.summary(a.name), database: a.db ? a.db.type : null,
     releases: a.releases.map(({ id, ts, by, meta }) => ({ id, ts, by, meta })).reverse(),
   })));
   const url = (name) => { const d = doms.summary(name).find((x) => x.kind === 'primary'); return d ? `${d.tls ? 'https' : 'http'}://${d.host}` : null; };
   const version = (name) => { const a = get(name), r = a && a.releases.find((x) => x.id === a.current), m = r && r.meta; return m && m.sha ? { tag: '', ahead: 0, sha: m.sha, branch: m.branch || '' } : null; };
 
-  return { get, create, setEnv, readEnv, checkManifest, deploy, rollback, remove, list, url, version };
+  return { databaseProblem, databaseInfo, addDatabase, migrate, dbName: (name) => { const a = get(name); return a && a.db && a.db.type === 'postgres' ? a.db.name : null; }, get, create, setEnv, readEnv, checkManifest, deploy, rollback, remove, list, url, version };
 };

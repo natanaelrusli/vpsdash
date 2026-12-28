@@ -12,14 +12,15 @@ import { fmtB } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 interface B { file: string; size: number; mtime: number; offsite: boolean }
-interface Cfg { type?: 'sqlite' | 'dir'; path: string; keep?: number }
-interface Resp { backups: B[]; config: Cfg | null; offsite: { enabled: boolean; bucket: string | null; endpoint: string | null }; intervalHours: number }
+type Kind = 'sqlite' | 'dir' | 'postgres'
+interface Cfg { type?: Kind; path: string; keep?: number }
+interface Resp { backups: B[]; config: Cfg | null; postgres: string | null; offsite: { enabled: boolean; bucket: string | null; endpoint: string | null }; intervalHours: number }
 
 export function BackupsDialog({ service, onClose }: { service: Service | null; onClose: () => void }) {
   const [d, setD] = useState<Resp | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [edit, setEdit] = useState(false)
-  const [type, setType] = useState<'sqlite' | 'dir'>('sqlite'); const [path, setPath] = useState(''); const [keep, setKeep] = useState('20')
+  const [type, setType] = useState<Kind>('sqlite'); const [path, setPath] = useState(''); const [keep, setKeep] = useState('20')
   const [restore, setRestore] = useState<B | null>(null)
   const [result, setResult] = useState<string | null>(null)
 
@@ -28,6 +29,7 @@ export function BackupsDialog({ service, onClose }: { service: Service | null; o
     const { data } = await api<Resp>(`/api/services/${service.name}/backups`)
     setD(data)
     if (data.config) { setType(data.config.type ?? 'sqlite'); setPath(data.config.path); setKeep(String(data.config.keep ?? 20)) }
+    else if (data.postgres) setType('postgres')
     setEdit(!data.config)
   }, [service])
   useEffect(() => { setD(null); setResult(null); setPath(''); setType('sqlite'); setKeep('20'); load() }, [load])
@@ -69,14 +71,14 @@ export function BackupsDialog({ service, onClose }: { service: Service | null; o
           <div className="space-y-2 rounded-lg border border-dashed p-3">
             <div className="text-sm font-medium">{d.config ? 'Backup settings' : 'Set up backups for this service'}</div>
             <div className="flex flex-wrap items-center gap-2">
-              <ToggleGroup variant="outline" size="sm" value={[type]} onValueChange={(v) => v[0] && setType(v[0] as 'sqlite' | 'dir')} aria-label="What to back up">
-                <ToggleGroupItem value="sqlite">SQLite database</ToggleGroupItem><ToggleGroupItem value="dir">Folder (uploads, files)</ToggleGroupItem>
+              <ToggleGroup variant="outline" size="sm" value={[type]} onValueChange={(v) => v[0] && setType(v[0] as Kind)} aria-label="What to back up">
+                {d.postgres && <ToggleGroupItem value="postgres">PostgreSQL</ToggleGroupItem>}<ToggleGroupItem value="sqlite">SQLite database</ToggleGroupItem><ToggleGroupItem value="dir">Folder (uploads, files)</ToggleGroupItem>
               </ToggleGroup>
-              <Input className="h-8 min-w-56 flex-1 font-mono" placeholder={type === 'sqlite' ? '/var/lib/app/app.sqlite' : '/var/lib/app/uploads'} value={path} onChange={(e) => setPath(e.target.value)} aria-label="Path" />
+              <Input className="h-8 min-w-56 flex-1 font-mono" disabled={type === 'postgres'} placeholder={type === 'sqlite' ? '/var/lib/app/app.sqlite' : '/var/lib/app/uploads'} value={type === 'postgres' ? d.postgres ?? '' : path} onChange={(e) => setPath(e.target.value)} aria-label="Path" />
               <Input className="h-8 w-20 font-mono" inputMode="numeric" value={keep} onChange={(e) => setKeep(e.target.value.replace(/\D/g, ''))} aria-label="Copies to keep" title="Copies to keep" />
             </div>
             <div className="flex gap-2">
-              <Button size="sm" disabled={!path.trim() || !!busy} onClick={() => save()}>{busy === 'save' ? <Loader2 className="animate-spin" /> : null}Save</Button>
+              <Button size="sm" disabled={(type !== 'postgres' && !path.trim()) || !!busy} onClick={() => save()}>{busy === 'save' ? <Loader2 className="animate-spin" /> : null}Save</Button>
               {d.config && <><Button size="sm" variant="ghost" onClick={() => setEdit(false)}>Cancel</Button><Button size="sm" variant="ghost" className="ml-auto text-red-500" disabled={!!busy} onClick={() => save(true)}>Disable backups</Button></>}
             </div>
           </div>
@@ -84,7 +86,7 @@ export function BackupsDialog({ service, onClose }: { service: Service | null; o
         {d?.config && !edit && (
           <div className="flex flex-wrap items-center gap-2">
             <Button onClick={now} disabled={!!busy}>{busy === 'now' ? <Loader2 className="animate-spin" /> : <DatabaseBackup />}Back up now</Button>
-            <Badge variant="outline" className="h-6 max-w-72 gap-1 truncate font-mono text-[11px]">{d.config.type === 'dir' ? 'folder' : 'sqlite'} · {d.config.path}</Badge>
+            <Badge variant="outline" className="h-6 max-w-72 gap-1 truncate font-mono text-[11px]">{d.config.type === 'dir' ? 'folder' : d.config.type ?? 'sqlite'} · {d.config.path}</Badge>
             <Button size="icon-sm" variant="ghost" aria-label="Backup settings" onClick={() => setEdit(true)}><Settings2 /></Button>
             <div className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground">
               <CloudUpload className="size-3.5" />{d.offsite.enabled ? <>Off-site: <span className="font-mono">{d.offsite.bucket}</span></> : 'Off-site not configured'}

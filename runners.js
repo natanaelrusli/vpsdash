@@ -75,18 +75,21 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
     if (!apps.get(app)) return fail(404, 'unknown app');
     if (ref && !REF_RE.test(ref)) return fail(400, 'Invalid branch, tag or commit');
     if (activeFor(app)) return fail(409, 'A deploy of this app is already in progress');
-    if (!db.some((r) => (r.apps || []).includes(app))) return fail(409, 'No runner has this project linked. Run "vpsdash init" in the project folder.');
+    if (!db.some((r) => (r.apps || []).includes(app))) return fail(409, 'No runner has this project linked. Run "vpsdash deploy" in the project folder.');
     const j = open(app, { ref: ref || '', state: 'pending', who });
     j.job.log('Waiting for a runner…\n'); wake();
     return { status: 200, body: { ok: true, job: j.id } };
   }
-  function rollback(app, release, who) {
+  /** Work on an app that needs no runner, but must not overlap with a deploy. */
+  function onServer(app, title, who, fn) {
     if (!apps.get(app)) return { status: 404, body: { error: 'unknown app' } };
     if (activeFor(app)) return { status: 409, body: { error: 'A deploy of this app is already in progress' } };
-    const j = open(app, { state: 'deploying', who, title: `Roll back ${app}` });
-    apps.rollback(app, String(release), (t) => say(j, t)).catch((e) => { say(j, e.message); return false; }).then((ok) => done(j, ok));
+    const j = open(app, { state: 'deploying', who, title });
+    fn((t) => say(j, t)).catch((e) => { say(j, e.message); return false; }).then((ok) => done(j, ok));
     return { status: 200, body: { ok: true, job: j.id } };
   }
+  const rollback = (app, release, who) => onServer(app, `Roll back ${app}`, who, (log) => apps.rollback(app, String(release), log));
+  const migrate = (app, who) => onServer(app, `Migrate the database of ${app}`, who, (log) => apps.migrate(app, log));
   function cancel(app, who) {
     const j = activeFor(app); if (!j) return { status: 404, body: { error: 'Nothing is running' } };
     if (j.state === 'deploying') return { status: 409, body: { error: 'Already switching over on the server; roll back afterwards instead' } };
@@ -130,6 +133,7 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
       if (r.status === 200 && !(me.apps ||= []).includes(r.body.name)) { me.apps.push(r.body.name); save(); }
       return send(res, r.status, r.body);
     }
+    if (p === '/database' && M === 'GET') return send(res, 200, { problem: await apps.databaseProblem(url.searchParams.get('app'), url.searchParams.get('type')) });
     if (p === '/poll' && M === 'POST') {
       const linked = strList((await json(req)).apps);
       polling.set(me.id, Date.now()); if (linked.join() !== (me.apps || []).join()) { me.apps = linked; save(); }
@@ -141,7 +145,7 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
     }
     if (p === '/jobs' && M === 'POST') { // "vpsdash deploy" on the runner
       const app = str((await json(req)).app, 40);
-      if (!apps.get(app)) return send(res, 404, { error: `Unknown app ${app}. Run "vpsdash init" first.` });
+      if (!apps.get(app)) return send(res, 404, { error: `Unknown app ${app}. Run "vpsdash init" in the project folder first.` });
       if (activeFor(app)) return send(res, 409, { error: 'A deploy of this app is already in progress' });
       return send(res, 200, { id: open(app, { runner: me.id, state: 'building', who }).id, app });
     }
@@ -167,14 +171,14 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
       j.state = 'deploying'; const file = path.join(ART, j.id);
       const got = await fileSha(file).catch(() => null);
       if (got !== b.sha256) { say(j, '\nUpload is corrupt (checksum mismatch)\n'); done(j, false); return send(res, 400, { error: 'checksum mismatch' }); }
-      const { install, release, start, health, persist } = b.manifest, k = b.meta || {};
+      const { install, database, migrate, release, start, health, persist } = b.manifest, k = b.meta || {};
       const meta = { sha: str(k.sha, 12), branch: str(k.branch, 100), subject: str(k.subject, 200), dirty: k.dirty === true };
       audit(who, `deploy ${j.app} ${meta.sha}`);
-      apps.deploy(j.app, { artifact: file, manifest: { install, release, start, health, persist }, meta, by: me.name }, (t) => say(j, t))
+      apps.deploy(j.app, { artifact: file, manifest: { install, database, migrate, release, start, health, persist }, meta, by: me.name }, (t) => say(j, t))
         .catch((e) => { say(j, e.message); return false; }).then((ok) => done(j, ok));
       return send(res, 200, { ok: true });
     }
     return send(res, 404, { error: 'not found' });
   }
-  return { handle, newToken, removeRunner, trigger, rollback, cancel, list, activeJobs, busyWith: (app) => !!activeFor(app) };
+  return { handle, newToken, removeRunner, trigger, rollback, migrate, cancel, list, activeJobs, busyWith: (app) => !!activeFor(app) };
 };

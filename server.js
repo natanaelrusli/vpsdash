@@ -173,6 +173,8 @@ async function makeBackup(s, label = '') {
       const t = spawn('sudo', ['-n', 'tar', '-czf', '-', '-C', path.dirname(cfg.path), path.basename(cfg.path)], { stdio: ['ignore', 'pipe', 'pipe'] });
       let err = ''; t.stderr.on('data', (d) => { err += d; });
       await Promise.all([pipeline(t.stdout, fs.createWriteStream(raw, { mode: 0o600 })), new Promise((res, rej) => t.on('close', (c) => (c === 0 || c === 1 ? res() : rej(new Error(err.trim().slice(-300) || 'tar failed')))))]);
+    } else if (cfg.type === 'postgres') {
+      file = tag + '.sql.gz'; raw = path.join(dir, file); await databases.dump(cfg.path, raw);
     } else {
       raw = path.join(dir, tag + '.sqlite'); file = tag + '.sqlite.gz';
       const { DatabaseSync } = require('node:sqlite');
@@ -213,6 +215,9 @@ async function restoreBackup(s, file, who) {
     if (isDirBackup(cfg)) {
       if (!file.endsWith('.tar.gz')) return { status: 400, body: { error: 'this backup is not a directory archive' } };
       const t = await run('tar', ['-tzf', src], { timeout: 60000 }); if (!t.ok) return { status: 400, body: { error: 'archive is corrupt: ' + t.stderr.slice(-200) } };
+    } else if (cfg.type === 'postgres') {
+      if (!file.endsWith('.sql.gz')) return { status: 400, body: { error: 'this backup is not a PostgreSQL dump' } };
+      await pipeline(fs.createReadStream(src), zlib.createGunzip(), async (it) => { for await (const _ of it); }); // whole file readable
     } else {
       if (!file.endsWith('.sqlite.gz')) return { status: 400, body: { error: 'this backup is not a database snapshot' } };
       await pipeline(fs.createReadStream(src), zlib.createGunzip(), fs.createWriteStream(tmp, { mode: 0o600 }));
@@ -231,6 +236,8 @@ async function restoreBackup(s, file, who) {
       r = await run('sudo', ['-n', 'tar', '-xzf', src, '-C', path.dirname(cfg.path)], { timeout: 600000 });
       if (!r.ok) { await run('sudo', ['-n', 'rm', '-rf', cfg.path]); await run('sudo', ['-n', 'mv', old, cfg.path]); throw new Error('extract failed, original restored: ' + r.stderr.slice(-200)); }
       step(`Previous data kept at ${old} (delete it when you are sure).`);
+    } else if (cfg.type === 'postgres') {
+      await databases.restore(cfg.path, src);
     } else {
       const st = fs.statSync(cfg.path);
       const r = await run('sudo', ['-n', 'install', '-o', String(st.uid), '-g', String(st.gid), '-m', (st.mode & 0o777).toString(8), tmp, cfg.path]); if (!r.ok) throw new Error(r.stderr);
@@ -252,6 +259,10 @@ async function restoreBackup(s, file, who) {
 // Save backup settings for a service into config.json.
 function saveBackupConfig(s, b) {
   if (b.remove) { delete s.backup; }
+  else if (b.type === 'postgres') {
+    const name = apps.dbName(s.name); if (!name) return 'This service has no PostgreSQL database';
+    s.backup = { type: 'postgres', path: name, keep: Math.min(Math.max(parseInt(b.keep, 10) || 20, 1), 100) };
+  }
   else {
     const type = b.type === 'dir' ? 'dir' : 'sqlite'; const p = String(b.path || '').replace(/\/+$/, '');
     if (!path.isAbsolute(p) || p.split('/').includes('..') || p === '' ) return 'Path must be absolute';
@@ -414,7 +425,8 @@ const uptime = require('./uptime')({ loadJson, saveJson });
 const ops = require('./ops')({ conf, run, evaluate, doms, jobs, uptime });
 const projects = require('./projects')({ conf, run, jobs });
 const tasks = require('./tasks')({ DATA, loadJson, saveJson, audit, pushAlert });
-const apps = require('./apps')({ conf, run, loadJson, saveJson, persistConf, audit, busy, probe, makeBackup, pushAlert, doms, byName });
+const databases = require('./databases')({ jobs });
+const apps = require('./apps')({ databases, conf, run, loadJson, saveJson, persistConf, audit, busy, probe, makeBackup, pushAlert, doms, byName });
 const runners = require('./runners')({ DATA, loadJson, saveJson, audit, jobs, apps });
 const activity = require('./activity')({ run, jobs, tasks, getHistory: () => history, ops, conf });
 
@@ -547,7 +559,7 @@ const server = http.createServer(async (req, res) => {
     }
     if ((m = p.match(/^\/api\/services\/([\w.-]+)\/backups$/)) && req.method === 'GET') {
       const s = byName(m[1]); if (!s) return send(res, 404, { error: 'unknown service' });
-      return send(res, 200, { backups: s.backup ? listBackups(s.name) : [], config: s.backup || null, offsite: off.info(), intervalHours: BK_HOURS });
+      return send(res, 200, { backups: s.backup ? listBackups(s.name) : [], config: s.backup || null, postgres: apps.dbName(s.name), offsite: off.info(), intervalHours: BK_HOURS });
     }
     if ((m = p.match(/^\/api\/services\/([\w.-]+)\/backup-config$/)) && req.method === 'POST') {
       const s = byName(m[1]); if (!s) return send(res, 404, { error: 'unknown service' });
@@ -678,14 +690,17 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/jobs' && req.method === 'GET') return send(res, 200, { jobs: jobs.list() });
     if ((m = p.match(/^\/api\/jobs\/(\w+)$/)) && req.method === 'GET') { const j = jobs.get(m[1]); return j ? send(res, 200, j) : send(res, 404, { error: 'unknown job' }); }
     // ----- apps built by runners -----
-    if (p === '/api/apps' && req.method === 'GET') return send(res, 200, { apps: await apps.list(), runners: runners.list(), active: runners.activeJobs() });
+    if (p === '/api/apps' && req.method === 'GET') return send(res, 200, { apps: await apps.list(), runners: runners.list(), active: runners.activeJobs(), postgres: await databases.postgres() });
+    if (p === '/api/postgres/install' && req.method === 'POST') return send(res, 200, { ok: true, job: databases.install(clientIp(req)).id });
+    if ((m = p.match(/^\/api\/apps\/([a-z0-9-]+)\/database$/)) && req.method === 'GET') { const d = await apps.databaseInfo(m[1]); return d ? send(res, 200, d) : send(res, 404, { error: 'unknown app' }); }
     if (p === '/api/runners/token' && req.method === 'POST') return send(res, 200, runners.newToken(clientIp(req)));
     if ((m = p.match(/^\/api\/runners\/(\w+)\/delete$/)) && req.method === 'POST') return runners.removeRunner(m[1], clientIp(req)) ? send(res, 200, { ok: true }) : send(res, 404, { error: 'unknown runner' });
     if ((m = p.match(/^\/api\/apps\/([a-z0-9-]+)\/env$/)) && req.method === 'GET') { const a = apps.get(m[1]); return a ? send(res, 200, { text: apps.readEnv(a) }) : send(res, 404, { error: 'unknown app' }); }
-    if ((m = p.match(/^\/api\/apps\/([a-z0-9-]+)\/(deploy|cancel|rollback|env|delete)$/)) && req.method === 'POST') {
+    if ((m = p.match(/^\/api\/apps\/([a-z0-9-]+)\/(deploy|cancel|rollback|env|database|migrate|delete)$/)) && req.method === 'POST') {
       const b = await readBody(req, 100000), who = clientIp(req);
       const r = m[2] === 'deploy' ? runners.trigger(m[1], String(b.ref || '').trim(), who) : m[2] === 'cancel' ? runners.cancel(m[1], who)
         : m[2] === 'rollback' ? runners.rollback(m[1], b.release, who) : m[2] === 'env' ? apps.setEnv(m[1], b.text, who)
+        : m[2] === 'migrate' ? runners.migrate(m[1], who) : m[2] === 'database' ? await apps.addDatabase(m[1], b.type, who)
         : runners.busyWith(m[1]) ? { status: 409, body: { error: 'A deploy of this app is in progress' } } : await apps.remove(m[1], b.confirm, who);
       return send(res, r.status, r.body);
     }
