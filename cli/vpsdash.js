@@ -29,6 +29,8 @@ const HELP = `vpsdash: build web apps here, run them on your VPS
   vpsdash uninstall          stop the background runner
   vpsdash status             show the connection, runner and linked projects
 
+  vpsdash stats on|off       send this machine's specs and load to the dashboard, or stop doing so
+
   vpsdash register --url <dashboard> --token <token> [--name <name>]
   vpsdash set-url <url>      the dashboard moved to another address
   vpsdash update             get the latest version of this tool from the dashboard
@@ -75,7 +77,7 @@ async function register(args) {
   const old = loadConf();
   const r = await call({ url }, 'POST', '/register', { json: { token, name: opt(args, 'name') || os.hostname().replace(/\.local$/, ''), platform: process.platform, arch: process.arch } });
   if (old && old.token) await call(old, 'POST', '/unregister', { timeout: 5000 }).catch(() => {});
-  saveConf({ url, id: r.id, token: r.token, name: r.name, projects: old && old.url === url ? old.projects || {} : {} });
+  saveConf({ url, id: r.id, token: r.token, name: r.name, projects: old && old.url === url ? old.projects || {} : {}, ...(old && old.stats === false ? { stats: false } : {}) });
   console.log(`Registered as "${r.name}" with ${url}`);
 }
 
@@ -341,24 +343,28 @@ async function load(before) {
   try { const d = fs.statfsSync(os.homedir()); l.diskTotal = d.blocks * d.bsize; l.diskFree = d.bavail * d.bsize; } catch {}
   return { now, l };
 }
-/** Runs next to the poll loop, so the load also arrives during a build. Trouble is not reported: the poll loop does that. */
+const statsOn = (conf) => conf.stats !== false;
+/** Runs next to the poll loop, so the load also arrives during a build. Trouble is not reported: the poll loop does that.
+ *  Ends when "vpsdash stats off" is set; the poll loop starts it again. */
 async function statsLoop() {
   const spec = await specs(); let before = cpuTimes(); await sleep(1000);
   for (;;) {
-    try { const r = await load(before); before = r.now; const conf = loadConf(); if (conf) await call(conf, 'POST', '/stats', { json: { spec, load: r.l }, timeout: 10e3 }); } catch {}
+    const conf = loadConf(); if (!conf || !statsOn(conf)) return;
+    try { const r = await load(before); before = r.now; await call(conf, 'POST', '/stats', { json: { spec, load: r.l }, timeout: 10e3 }); } catch {}
     await sleep(STATS_MS);
   }
 }
 
 async function runLoop() {
   let conf = needConf(), wait = 0; const say = (m) => console.log(`${new Date().toISOString()} ${m}`);
+  let stats = null; // the running statsLoop
   say(`Runner "${conf.name}" waiting for deploys from ${conf.url}`);
   fs.rmSync(path.join(HOME, 'builds'), { recursive: true, force: true });
-  statsLoop().catch((e) => say(`Cannot read this machine's load: ${e.message}`));
   for (;;) {
     conf = loadConf() || die('Not registered anymore');
+    if (!stats && statsOn(conf)) stats = statsLoop().catch((e) => say(`Cannot read this machine's load: ${e.message}`)).finally(() => { stats = null; });
     try {
-      const { job } = await call(conf, 'POST', '/poll', { json: { apps: Object.keys(conf.projects || {}) }, timeout: 45e3 });
+      const { job } = await call(conf, 'POST', '/poll', { json: { apps: Object.keys(conf.projects || {}), stats: statsOn(conf) }, timeout: 45e3 });
       if (wait) { say('Connected again'); wait = 0; }
       if (!job) continue;
       say(`Building ${job.app} ${job.ref || ''}`);
@@ -417,7 +423,7 @@ const running = () => (MAC ? /state = running/.test(cmd('launchctl', 'print', `$
 // ---------- other commands ----------
 async function status() {
   const c = needConf(); const w = await call(c, 'GET', '/whoami').catch((e) => ({ error: e.message }));
-  console.log(`Dashboard   ${c.url} ${w.error ? `(${w.error})` : `(connected to ${w.server})`}\nRunner      ${c.name}, ${running() ? 'running in the background' : 'not running in the background (vpsdash install)'}\nProjects${Object.keys(c.projects || {}).length ? '' : '    none, run "vpsdash deploy" in a project'}`);
+  console.log(`Dashboard   ${c.url} ${w.error ? `(${w.error})` : `(connected to ${w.server})`}\nRunner      ${c.name}, ${running() ? 'running in the background' : 'not running in the background (vpsdash install)'}\nStats       ${statsOn(c) ? 'on, specs and load are sent to the dashboard' : 'off'}\nProjects${Object.keys(c.projects || {}).length ? '' : '    none, run "vpsdash deploy" in a project'}`);
   for (const [n, d] of Object.entries(c.projects || {})) console.log(`  ${n}  ${d}${fs.existsSync(d) ? '' : '  (missing)'}`);
 }
 async function listApps() {
@@ -431,10 +437,16 @@ async function update() {
   const f = path.join(HOME, 'vpsdash.js'); fs.writeFileSync(f + '.new', t); fs.renameSync(f + '.new', f); console.log('Updated.');
   if (running()) { const x = spawnSync(process.execPath, [f, 'install'], { stdio: 'inherit' }); process.exitCode = x.status; }
 }
+function setStats(args) { // the background runner reads the config by itself, so a build in progress is not interrupted
+  const c = needConf();
+  if (args[0] && !['on', 'off'].includes(args[0])) die('usage: vpsdash stats on|off');
+  if (args[0]) { c.stats = args[0] === 'on'; saveConf(c); }
+  console.log(statsOn(c) ? `Stats are on: this machine's specs and load are sent to the dashboard.${args[0] ? ' It can take half a minute to start, or until a running build is done.' : ''}` : `Stats are off.${args[0] ? ' The background runner stops within 10 seconds; deploys keep working.' : ''}`);
+}
 function unlink(args) { const c = needConf(); if (!args[0] || !(c.projects || {})[args[0]]) die('usage: vpsdash unlink <name> (see: vpsdash status)'); delete c.projects[args[0]]; saveConf(c); console.log(`Unlinked ${args[0]}. The app on the server keeps running.`); }
 async function unregister() { const c = needConf(); await call(c, 'POST', '/unregister').catch((e) => { if (e.status !== 401) console.log(`Could not tell the server (${e.message}); remove the runner in the dashboard too.`); }); uninstall(); fs.rmSync(CONF, { force: true }); console.log('Unregistered.'); }
 
-const COMMANDS = { register, init, deploy, run: runLoop, install, uninstall, status, apps: listApps, 'set-url': setUrl, update, unlink, unregister };
+const COMMANDS = { register, init, deploy, run: runLoop, install, uninstall, status, stats: setStats, apps: listApps, 'set-url': setUrl, update, unlink, unregister };
 const [name, ...rest] = process.argv.slice(2);
 if (!name || /^(-h|--help|help)$/.test(name)) console.log(HELP);
 else if (!Object.hasOwn(COMMANDS, name)) { console.error(`Unknown command "${name}"\n\n${HELP}`); process.exit(1); }

@@ -20,7 +20,7 @@ const REF_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._\/-]{0,99}$/;
 module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps }) {
   const ART = path.join(DATA, 'artifacts');
   fs.rmSync(ART, { recursive: true, force: true }); fs.mkdirSync(ART, { recursive: true, mode: 0o700 }); // uploads never outlive the process
-  let db = loadJson('runners.json', []); // [{ id, name, platform, arch, hash, created, lastSeen, apps, spec }]
+  let db = loadJson('runners.json', []); // [{ id, name, platform, arch, hash, created, lastSeen, apps, spec, statsOff }]
   const save = () => saveJson('runners.json', db);
   setInterval(save, 5 * 60e3).unref();
   const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -29,7 +29,7 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
   const loads = new Map();     // runner id -> { ts, ...latest load }; not worth keeping across restarts
   const waiters = new Set();   // parked polls
   const active = new Map();    // job id -> { id, app, ref, runner, state, seen, canceled, tail, job, manifest }
-  const isOnline = (r) => Date.now() - (polling.get(r.id) || 0) < POLL_MS + 15e3;
+  const isOnline = (r) => Date.now() - (polling.get(r.id) || 0) < POLL_MS + 15e3 || [...active.values()].some((j) => j.runner === r.id && j.state === 'building'); // no polls during a build
   const activeFor = (app) => [...active.values()].find((j) => j.app === app && j.state !== 'done');
 
   // ---------- jobs ----------
@@ -99,7 +99,7 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
     return { status: 200, body: { ok: true } };
   }
   const loadOf = (id) => { const l = loads.get(id); return l && Date.now() - l.ts < STATS_MAX_AGE ? l : null; };
-  const list = () => db.map(({ hash, ...r }) => ({ ...r, load: loadOf(r.id), apps: (r.apps || []).filter(apps.get), online: isOnline(r) }));
+  const list = () => db.map(({ hash, ...r }) => ({ ...r, load: r.statsOff ? null : loadOf(r.id), apps: (r.apps || []).filter(apps.get), online: isOnline(r) }));
   const activeJobs = () => Object.fromEntries([...active.values()].filter((j) => j.state !== 'done').map((j) => [j.app, { id: j.id, state: j.state }]));
 
   // ---------- runner side (bearer token, no cookies) ----------
@@ -139,7 +139,8 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
     }
     if (p === '/database' && M === 'GET') return send(res, 200, { problem: await apps.databaseProblem(url.searchParams.get('app'), url.searchParams.get('type')) });
     if (p === '/poll' && M === 'POST') {
-      const linked = strList((await json(req)).apps);
+      const b = await json(req), linked = strList(b.apps), off = b.stats === false;
+      if (off !== !!me.statsOff) { me.statsOff = off; if (off) loads.delete(me.id); save(); }
       polling.set(me.id, Date.now()); if (linked.join() !== (me.apps || []).join()) { me.apps = linked; save(); }
       const w = { id: me.id, end(status, v) { clearTimeout(w.t); waiters.delete(w); polling.set(me.id, Date.now()); send(res, status, v); }, tryClaim() { const job = claim(me, linked); if (job) w.end(200, { job }); return !!job; } };
       if (w.tryClaim()) return;
@@ -152,7 +153,6 @@ module.exports = function runners({ DATA, loadJson, saveJson, audit, jobs, apps 
       const spec = { os: str(s.os, 80), model: str(s.model, 80), cpu: str(s.cpu, 80), cores: str(s.cores, 80), gpu: str(s.gpu, 80), node: str(s.node, 20), threads: num(s.threads), memory: num(s.memory) };
       if (JSON.stringify(spec) !== JSON.stringify(me.spec)) { me.spec = spec; save(); }
       loads.set(me.id, { ts: Date.now(), cpu: num(l.cpu, 100), avg: (Array.isArray(l.avg) ? l.avg : []).slice(0, 3).map((v) => num(v) ?? 0), uptime: num(l.uptime), memUsed: num(l.memUsed), swapUsed: num(l.swapUsed), swapTotal: num(l.swapTotal), diskTotal: num(l.diskTotal), diskFree: num(l.diskFree) });
-      polling.set(me.id, Date.now()); // a building runner does not poll, but it is online
       return send(res, 200, { ok: true });
     }
     if (p === '/jobs' && M === 'POST') { // "vpsdash deploy" on the runner

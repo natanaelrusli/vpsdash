@@ -38,6 +38,7 @@ Needs Node 20+ (`brew install node`) and a dashboard reachable over HTTPS.
 
 The **Apps** page shows each runner's specs (model, processor, graphics, memory, system) and its current CPU, memory and disk use, sent every
 10 seconds, also during a build. A runner installed before this existed needs `vpsdash update` once.
+To stop it, run `vpsdash stats off` on the runner; deploys keep working, and `vpsdash stats on` brings it back.
 
 ### Deploy an app
 ```bash
@@ -101,6 +102,7 @@ Anything that listens on `$PORT` works, with or without a frontend. Point `healt
 | `vpsdash init [name]` | only set up: link this folder and write `vpsdash.json` |
 | `vpsdash apps` | list the apps on the server |
 | `vpsdash status` | connection, background agent and linked projects |
+| `vpsdash stats on` / `off` | send this machine's specs and load to the dashboard, or stop |
 | `vpsdash install` / `uninstall` | start or remove the background agent |
 | `vpsdash run` | run the agent in the foreground |
 | `vpsdash update` | get the latest version from the dashboard |

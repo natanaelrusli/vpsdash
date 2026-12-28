@@ -23,7 +23,7 @@ interface Release { id: string; ts: number; by: string; meta: { sha: string; bra
 interface App { name: string; port: number; current: string | null; path: string; state: string | null; database: DbType | null; domains: { host: string; kind: string; tls: boolean }[]; releases: Release[] }
 interface Spec { os: string; model: string; cpu: string; cores: string; gpu: string; node: string; threads: number | null; memory: number | null }
 interface Load { cpu: number | null; avg: number[]; uptime: number | null; memUsed: number | null; swapUsed: number | null; swapTotal: number | null; diskTotal: number | null; diskFree: number | null }
-interface Runner { id: string; name: string; platform: string; arch: string; lastSeen: number; apps: string[]; online: boolean; spec?: Spec; load: Load | null }
+interface Runner { id: string; name: string; platform: string; arch: string; lastSeen: number; apps: string[]; online: boolean; spec?: Spec; statsOff?: boolean; load: Load | null }
 interface Data { apps: App[]; postgres: { version: string; port: number } | null; runners: Runner[]; active: Record<string, { id: string; state: 'pending' | 'building' | 'deploying' }> }
 type Result = { ok?: boolean; job?: string; error?: string }
 
@@ -58,7 +58,9 @@ function Meter({ label, pct, detail }: { label: string; pct: number | null; deta
 }
 
 /** Specs and current load of a runner's machine. Specs stay visible while it is offline. */
-function Machine({ runner: { spec, load, online } }: { runner: Runner }) {
+function Machine({ runner: { spec, load, online, statsOff } }: { runner: Runner }) {
+  const off = statsOff && <p className="text-xs text-muted-foreground">Live load is turned off. To turn it on, run <span className="font-mono">vpsdash stats on</span> on this machine.</p>
+  if (!spec && off) return off
   if (!spec) return online ? <p className="text-xs text-muted-foreground">To see this machine’s specs and load, run <span className="font-mono">vpsdash update</span> on it.</p> : null
   const share = (used: number | null, total: number | null) => (used == null || !total ? null : Math.min(100, (100 * used) / total))
   const facts = [
@@ -68,6 +70,7 @@ function Machine({ runner: { spec, load, online } }: { runner: Runner }) {
   const diskUsed = load?.diskTotal != null && load.diskFree != null ? load.diskTotal - load.diskFree : null
   return (
     <div className="space-y-4">
+      {off}
       {load && (
         <div className="grid gap-x-6 gap-y-4 sm:grid-cols-3">
           <Meter label="CPU" pct={load.cpu} detail={`Load ${load.avg.map((v) => v.toFixed(1)).join(', ')}${spec.threads ? ` on ${spec.threads} threads` : ''}`} />
