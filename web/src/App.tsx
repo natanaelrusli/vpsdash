@@ -17,6 +17,7 @@ const Logs = lazy(() => import('@/pages/logs'))
 const Alerts = lazy(() => import('@/pages/alerts'))
 const Domains = lazy(() => import('@/pages/domains'))
 const Security = lazy(() => import('@/pages/security'))
+const Apps = lazy(() => import('@/pages/apps'))
 const Projects = lazy(() => import('@/pages/projects'))
 const TerminalPage = lazy(() => import('@/pages/terminal'))
 const Tasks = lazy(() => import('@/pages/tasks'))
@@ -55,6 +56,7 @@ export default function App() {
               <Route path="domains" element={<Domains />} />
               <Route path="bandwidth" element={<Bandwidth />} />
               <Route path="security" element={<Security />} />
+              <Route path="apps" element={<Apps />} />
               <Route path="projects" element={<Projects />} />
               <Route path="terminal" element={<TerminalPage />} />
               <Route path="tasks" element={<Tasks />} />

@@ -84,7 +84,7 @@ async function serviceInfo(s) {
     name: s.name, label: s.label || s.name, group: s.group || 'apps', unit: s.unit,
     state: p.ActiveState || 'unknown', sub: p.SubState || '', pid: +p.MainPID || 0, mem, uptime,
     restarts: +p.NRestarts || 0, cpu: (metrics.service(s.name) || {}).cpu ?? null, muted: isMuted('svc:' + s.name), health, actions: s.actions || ['restart'], deployApp: s.deployApp || null,
-    version: s.deployApp ? await runningVersion(s.deployApp) : null,
+    version: s.deployApp ? await runningVersion(s.deployApp) : apps.version(s.name),
     backup: !!s.backup,
     port: s.port || (s.health && +(s.health.match(/:(\d+)/) || [])[1]) || null, domains: doms.summary(s.name),
   };
@@ -414,6 +414,8 @@ const uptime = require('./uptime')({ loadJson, saveJson });
 const ops = require('./ops')({ conf, run, evaluate, doms, jobs, uptime });
 const projects = require('./projects')({ conf, run, jobs });
 const tasks = require('./tasks')({ DATA, loadJson, saveJson, audit, pushAlert });
+const apps = require('./apps')({ conf, run, loadJson, saveJson, persistConf, audit, busy, probe, makeBackup, pushAlert, doms, byName });
+const runners = require('./runners')({ DATA, loadJson, saveJson, audit, jobs, apps });
 const activity = require('./activity')({ run, jobs, tasks, getHistory: () => history, ops, conf });
 
 // Scheduled backups (default: daily) + alert when an app has no recent backup.
@@ -478,15 +480,20 @@ function serveStatic(p, res) {
   fs.createReadStream(file).pipe(res);
 }
 
-const readBody = (req) => new Promise((resolve) => {
-  let b = ''; req.on('data', (c) => { b += c; if (b.length > 10000) req.destroy(); });
+const readBody = (req, max = 10000) => new Promise((resolve) => {
+  let b = ''; req.on('data', (c) => { b += c; if (b.length > max) req.destroy(); });
   req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve({}); } });
 });
 
+const CLI_FILES = { '/cli/install.sh': 'install.sh', '/cli/vpsdash.js': 'vpsdash.js' };
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   try {
+    if (req.method === 'GET' && CLI_FILES[p]) { // the runner CLI and its installer; nothing secret in them
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      return res.end(fs.readFileSync(path.join(ROOT, 'cli', CLI_FILES[p])));
+    }
     if (req.method === 'GET' && !p.startsWith('/api/')) return serveStatic(p, res);
 
     if (p === '/api/login' && req.method === 'POST') {
@@ -505,6 +512,8 @@ const server = http.createServer(async (req, res) => {
       await new Promise((r) => setTimeout(r, 800));
       return send(res, 401, { error: 'Wrong password' });
     }
+
+    if (p.startsWith('/api/runner/')) return await runners.handle(req, res, url, send); // bearer-token auth of its own
 
     const tok = authed(req);
     if (!tok) return send(res, 401, { error: 'unauthorized' });
@@ -668,6 +677,18 @@ const server = http.createServer(async (req, res) => {
     // ----- jobs -----
     if (p === '/api/jobs' && req.method === 'GET') return send(res, 200, { jobs: jobs.list() });
     if ((m = p.match(/^\/api\/jobs\/(\w+)$/)) && req.method === 'GET') { const j = jobs.get(m[1]); return j ? send(res, 200, j) : send(res, 404, { error: 'unknown job' }); }
+    // ----- apps built by runners -----
+    if (p === '/api/apps' && req.method === 'GET') return send(res, 200, { apps: await apps.list(), runners: runners.list(), active: runners.activeJobs() });
+    if (p === '/api/runners/token' && req.method === 'POST') return send(res, 200, runners.newToken(clientIp(req)));
+    if ((m = p.match(/^\/api\/runners\/(\w+)\/delete$/)) && req.method === 'POST') return runners.removeRunner(m[1], clientIp(req)) ? send(res, 200, { ok: true }) : send(res, 404, { error: 'unknown runner' });
+    if ((m = p.match(/^\/api\/apps\/([a-z0-9-]+)\/env$/)) && req.method === 'GET') { const a = apps.get(m[1]); return a ? send(res, 200, { text: apps.readEnv(a) }) : send(res, 404, { error: 'unknown app' }); }
+    if ((m = p.match(/^\/api\/apps\/([a-z0-9-]+)\/(deploy|cancel|rollback|env|delete)$/)) && req.method === 'POST') {
+      const b = await readBody(req, 100000), who = clientIp(req);
+      const r = m[2] === 'deploy' ? runners.trigger(m[1], String(b.ref || '').trim(), who) : m[2] === 'cancel' ? runners.cancel(m[1], who)
+        : m[2] === 'rollback' ? runners.rollback(m[1], b.release, who) : m[2] === 'env' ? apps.setEnv(m[1], b.text, who)
+        : runners.busyWith(m[1]) ? { status: 409, body: { error: 'A deploy of this app is in progress' } } : await apps.remove(m[1], b.confirm, who);
+      return send(res, r.status, r.body);
+    }
     // ----- projects -----
     if (p === '/api/projects' && req.method === 'GET') return send(res, 200, { ...(await projects.list()), gh: await projects.ghStatus() });
     if (p === '/api/projects/clone' && req.method === 'POST') { const r = projects.clone(await readBody(req), clientIp(req)); return send(res, r.status, r.body); }
@@ -696,7 +717,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/terminal/dirs' && req.method === 'GET') return send(res, 200, { dirs: projects.termDirs(), sessions: await term.sessions() });
     if (p === '/api/terminal/kill' && req.method === 'POST') { const b = await readBody(req); return send(res, 200, { ok: b.session ? await term.killSession(b.session) : await term.kill(String(b.dir || '')) }); }
     send(res, 404, { error: 'not found' });
-  } catch (e) { console.error(e); send(res, 500, { error: 'server error' }); }
+  } catch (e) { if (res.headersSent) return; if (e.status) return send(res, e.status, { error: e.message }); console.error(e); send(res, 500, { error: 'server error' }); }
 });
 const term = require('./terminal')({ server, isAuthed: authed, run, audit, clientIp });
 server.listen(conf.port || 4100, conf.host || '127.0.0.1', () => console.log(`vpsdash on ${conf.host || '127.0.0.1'}:${conf.port || 4100}`));

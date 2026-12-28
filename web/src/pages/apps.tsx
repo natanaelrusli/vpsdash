@@ -1,0 +1,224 @@
+import { useEffect, useState, type ReactNode } from 'react'
+import { useNavigate } from 'react-router'
+import { toast } from 'sonner'
+import { Copy, ExternalLink, KeyRound, Laptop, Loader2, Package, Plus, Rocket, ScrollText, Trash2, Undo2, X } from 'lucide-react'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card } from '@/components/ui/card'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Skeleton } from '@/components/ui/skeleton'
+import { Textarea } from '@/components/ui/textarea'
+import { JobDialog } from '@/components/job-dialog'
+import { PageHeader } from '@/components/page-header'
+import { useDashboard } from '@/hooks/use-dashboard'
+import { usePoll } from '@/hooks/use-poll'
+import { api } from '@/lib/api'
+import { fmtAgo, fmtWhen } from '@/lib/format'
+import { cn } from '@/lib/utils'
+
+interface Release { id: string; ts: number; by: string; meta: { sha: string; branch: string; subject: string; dirty: boolean } | null }
+interface App { name: string; port: number; current: string | null; path: string; state: string | null; domains: { host: string; kind: string; tls: boolean }[]; releases: Release[] }
+interface Runner { id: string; name: string; platform: string; arch: string; lastSeen: number; apps: string[]; online: boolean }
+interface Data { apps: App[]; runners: Runner[]; active: Record<string, { id: string; state: 'pending' | 'building' | 'deploying' }> }
+type Result = { ok?: boolean; job?: string; error?: string }
+
+const post = (path: string, body: unknown = {}) => api<Result>(path, { method: 'POST', body: JSON.stringify(body) }).then((r) => r.data, () => ({ error: 'Request failed' }) as Result)
+const OS: Record<string, string> = { darwin: 'macOS', linux: 'Linux' }
+const STEP = { pending: 'Waiting for runner', building: 'Building', deploying: 'Going live' }
+
+function Command({ children }: { children: string }) {
+  const copy = async () => { try { await navigator.clipboard.writeText(children); toast.success('Copied to clipboard') } catch { toast.error('Copy failed') } }
+  return (
+    <div className="flex items-start gap-2 rounded-lg bg-muted/60 p-3">
+      <code className="min-w-0 flex-1 font-mono text-xs leading-relaxed break-all">{children}</code>
+      <Button size="icon-sm" variant="ghost" aria-label="Copy command" onClick={copy}><Copy /></Button>
+    </div>
+  )
+}
+
+function AddRunner({ open, onClose, runners }: { open: boolean; onClose: () => void; runners: Runner[] }) {
+  const [token, setToken] = useState(''); const [known, setKnown] = useState<string[]>([])
+  useEffect(() => {
+    if (!open) return
+    setToken(''); setKnown(runners.map((r) => r.id))
+    api<{ token?: string }>('/api/runners/token', { method: 'POST', body: '{}' }).then(({ data }) => setToken(data.token ?? '')).catch(() => toast.error('Could not create a token'))
+  }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+  const joined = open && token ? runners.find((r) => !known.includes(r.id)) : undefined
+  const url = window.location.origin
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-xl">
+        <DialogHeader><DialogTitle>Add a runner</DialogTitle><DialogDescription>Run this in a terminal on the machine that should build your apps, such as your Mac. It needs Node.js 20 or newer.</DialogDescription></DialogHeader>
+        {token ? <Command>{`curl -fsSL ${url}/cli/install.sh | sh -s -- --url ${url} --token ${token}`}</Command> : <Skeleton className="h-16 rounded-lg" />}
+        <p className="text-xs text-muted-foreground">The token works once and expires in an hour. A registered runner can deploy code to this server, so only add machines you trust.</p>
+        <p className="text-sm">Then, in your project folder:</p>
+        <Command>vpsdash init && vpsdash deploy</Command>
+        <DialogFooter className="items-center sm:justify-between">
+          <span role="status" className="flex items-center gap-2 text-sm text-muted-foreground">{joined ? <span className="font-medium text-emerald-500">{joined.name} is connected</span> : <><Loader2 className="size-3.5 animate-spin" />Waiting for the runner…</>}</span>
+          <Button variant={joined ? 'default' : 'outline'} onClick={onClose}>{joined ? 'Done' : 'Close'}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function DeployDialog({ app, onClose, onStarted }: { app: App; onClose: () => void; onStarted: (job: string) => void }) {
+  const [ref, setRef] = useState(''); const [busy, setBusy] = useState(false)
+  async function go() {
+    setBusy(true); const r = await post(`/api/apps/${app.name}/deploy`, { ref }); setBusy(false)
+    if (r.job) { onStarted(r.job); onClose() } else toast.error(r.error || 'Deploy failed')
+  }
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader><DialogTitle>Deploy {app.name}</DialogTitle><DialogDescription>The runner fetches this version from git, builds it and uploads the result. Unpushed work isn’t included; use <span className="font-mono">vpsdash deploy</span> for that.</DialogDescription></DialogHeader>
+        <Input autoFocus value={ref} onChange={(e) => setRef(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && !busy && go()} placeholder="Branch, tag or commit (default branch if empty)" aria-label="Branch, tag or commit" className="font-mono" />
+        <DialogFooter><Button variant="outline" onClick={onClose}>Cancel</Button><Button disabled={busy} onClick={go}>{busy ? <Loader2 className="animate-spin" /> : <Rocket />}Deploy</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function EnvDialog({ app, onClose }: { app: App; onClose: () => void }) {
+  const [text, setText] = useState<string | null>(null); const [busy, setBusy] = useState(false)
+  useEffect(() => { api<{ text: string }>(`/api/apps/${app.name}/env`).then(({ data }) => setText(data.text ?? '')).catch(() => toast.error('Could not load the environment')) }, [app.name])
+  async function go(restart: boolean) {
+    setBusy(true)
+    let r = await post(`/api/apps/${app.name}/env`, { text }); if (r.ok && restart) r = await post(`/api/services/${app.name}/restart`)
+    setBusy(false)
+    if (r.ok) { toast.success(restart ? 'Saved and restarted' : 'Saved'); onClose() } else toast.error(r.error || 'Saving failed')
+  }
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-xl">
+        <DialogHeader><DialogTitle>Environment of {app.name}</DialogTitle><DialogDescription>One KEY=value per line. Stored only on this server and kept across deploys. PORT is set to {app.port} for you.</DialogDescription></DialogHeader>
+        <Textarea rows={12} spellCheck={false} disabled={text === null} value={text ?? ''} onChange={(e) => setText(e.target.value)} placeholder={'DATABASE_URL=postgres://…\nSESSION_SECRET=…'} aria-label="Environment variables" className="max-h-[50vh] font-mono text-xs" />
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
+          <Button variant={app.current ? 'outline' : 'default'} disabled={busy || text === null} onClick={() => go(false)}>Save</Button>
+          {app.current && <Button disabled={busy || text === null} onClick={() => go(true)}>{busy && <Loader2 className="animate-spin" />}Save and restart</Button>}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function ReleasesDialog({ app, onClose, onStarted }: { app: App; onClose: () => void; onStarted: (job: string) => void }) {
+  async function go(release: string) { const r = await post(`/api/apps/${app.name}/rollback`, { release }); if (r.job) { onStarted(r.job); onClose() } else toast.error(r.error || 'Rollback failed') }
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-xl">
+        <DialogHeader><DialogTitle>Releases of {app.name}</DialogTitle><DialogDescription>Switching back takes a few seconds and doesn’t rebuild. Files, environment and database stay as they are now.</DialogDescription></DialogHeader>
+        <ul className="divide-y">
+          {app.releases.map((r) => (
+            <li key={r.id} className="flex items-center gap-3 py-2.5">
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm">{r.meta?.sha && <span className="mr-1.5 font-mono text-xs text-muted-foreground">{r.meta.sha}{r.meta.dirty && '*'}</span>}{r.meta?.subject || r.id}</div>
+                <div className="text-xs text-muted-foreground">{fmtWhen(r.ts)}, built on {r.by}</div>
+              </div>
+              {r.id === app.current ? <Badge variant="secondary" className="bg-emerald-500/15 text-emerald-500">Live</Badge> : <Button size="sm" variant="outline" onClick={() => go(r.id)}><Undo2 />Switch to this</Button>}
+            </li>
+          ))}
+        </ul>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function ConfirmDelete({ title, name, children, onClose, onConfirm }: { title: string; name: string; children: ReactNode; onClose: () => void; onConfirm: (typed: string) => Promise<Result> }) {
+  const [typed, setTyped] = useState(''); const [busy, setBusy] = useState(false)
+  async function go() { setBusy(true); const r = await onConfirm(typed); setBusy(false); if (r.ok) { toast.success(`${name} removed`); onClose() } else toast.error(r.error || 'Failed') }
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{children} Type <span className="font-mono">{name}</span> to confirm.</DialogDescription></DialogHeader>
+        <Input autoFocus value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={name} className="font-mono" aria-label="Confirm name" />
+        <DialogFooter><Button variant="outline" onClick={onClose}>Cancel</Button><Button variant="destructive" disabled={typed !== name || busy} onClick={go}><Trash2 />Delete</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+type Open = { kind: 'deploy' | 'env' | 'releases' | 'delete'; app: string } | { kind: 'runner'; runner: Runner } | null
+
+export default function Apps() {
+  const { data, error, reload } = usePoll<Data>('/api/apps', 3000)
+  const { refresh } = useDashboard(); const nav = useNavigate()
+  const [adding, setAdding] = useState(false); const [job, setJob] = useState<string | null>(null); const [open, setOpen] = useState<Open>(null)
+  const close = () => { setOpen(null); reload() }
+  const app = open && open.kind !== 'runner' ? data?.apps.find((a) => a.name === open.app) : undefined
+  async function cancel(name: string) { const r = await post(`/api/apps/${name}/cancel`); if (r.ok) toast.success('Canceled'); else toast.error(r.error || 'Cancel failed'); reload() }
+
+  return (
+    <section className="space-y-6">
+      <PageHeader title="Apps" actions={<Button onClick={() => setAdding(true)}><Plus />Add runner</Button>}>Build web apps on your own machine and run them here. A runner on your Mac does the building; this server gets the finished release.</PageHeader>
+      {error && !data && <p className="text-sm text-red-500">{error}</p>}
+      {!data ? !error && <div className="grid gap-4 lg:grid-cols-2">{[0, 1].map((i) => <Skeleton key={i} className="h-36 rounded-xl" />)}</div>
+        : !data.apps.length ? (
+          <Card className="items-center gap-2 px-5 py-12 text-center">
+            <Package className="size-8 text-muted-foreground" /><div className="font-medium">No apps yet</div>
+            <div className="max-w-md text-sm text-muted-foreground">{data.runners.length ? <>In your project folder on {data.runners[0].name}, run <span className="font-mono">vpsdash init && vpsdash deploy</span>.</> : 'Add your Mac as a runner to get started.'}</div>
+            {!data.runners.length && <Button className="mt-2" onClick={() => setAdding(true)}><Plus />Add runner</Button>}
+          </Card>
+        ) : (
+          <div className="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr))]">
+            {data.apps.map((a) => {
+              const cur = a.releases.find((r) => r.id === a.current), act = data.active[a.name]
+              const linked = data.runners.filter((r) => r.apps.includes(a.name)), online = linked.some((r) => r.online)
+              const host = a.domains.find((d) => d.kind === 'primary')
+              return (
+                <Card key={a.name} className="gap-3 px-5 py-4">
+                  <div className="flex items-start gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate leading-tight font-semibold">{a.name}</div>
+                      {host ? <a href={`${host.tls ? 'https' : 'http'}://${host.host}`} target="_blank" rel="noreferrer" className="inline-flex max-w-full items-center gap-1 text-xs text-muted-foreground hover:text-foreground"><span className="truncate">{host.host}</span><ExternalLink className="size-3 shrink-0" /></a>
+                        : <div className="text-xs text-muted-foreground">Port {a.port}{a.current && ', no domain yet'}</div>}
+                    </div>
+                    {act ? <Badge variant="secondary" className="gap-1.5 bg-sky-500/15 text-sky-500"><Loader2 className="animate-spin" />{STEP[act.state]}</Badge>
+                      : <Badge variant="secondary" className={cn(a.state === 'active' ? 'bg-emerald-500/15 text-emerald-500' : a.current && 'bg-red-500/15 text-red-500')}>{!a.current ? 'Not deployed' : a.state === 'active' ? 'Running' : a.state}</Badge>}
+                  </div>
+                  <div className="truncate text-xs text-muted-foreground">
+                    {cur ? <>{cur.meta?.sha && <span className="font-mono">{cur.meta.sha}{cur.meta.dirty && '*'} </span>}{cur.meta?.subject} · {fmtAgo(cur.ts)}</> : <>Run <span className="font-mono">vpsdash deploy</span> in the project folder.</>}
+                  </div>
+                  <div className="mt-auto flex flex-wrap items-center gap-1.5 border-t pt-3">
+                    {act ? <><Button size="sm" variant="outline" onClick={() => setJob(act.id)}><ScrollText />Follow</Button>{act.state !== 'deploying' && <Button size="sm" variant="outline" onClick={() => cancel(a.name)}><X />Cancel</Button>}</>
+                      : <Button size="sm" disabled={!online} title={online ? undefined : linked.length ? `${linked.map((r) => r.name).join(', ')} is offline` : 'No runner has this project linked'} onClick={() => setOpen({ kind: 'deploy', app: a.name })}><Rocket />{online ? 'Deploy' : 'Runner offline'}</Button>}
+                    <Button size="sm" variant="outline" onClick={() => setOpen({ kind: 'env', app: a.name })}><KeyRound />Environment</Button>
+                    {a.releases.length > 0 && <Button size="sm" variant="outline" onClick={() => setOpen({ kind: 'releases', app: a.name })}><Undo2 />Releases</Button>}
+                    {a.current && !host && <Button size="sm" variant="outline" onClick={() => nav('/services')}>Add domain</Button>}
+                    <Button size="icon-sm" variant="ghost" className="ml-auto" aria-label={`Delete ${a.name}`} onClick={() => setOpen({ kind: 'delete', app: a.name })}><Trash2 className="text-red-500" /></Button>
+                  </div>
+                </Card>
+              )
+            })}
+          </div>
+        )}
+      {!!data?.runners.length && (
+        <div className="space-y-2">
+          <h2 className="font-medium">Runners</h2>
+          <Card className="gap-0 divide-y py-0">
+            {data.runners.map((r) => (
+              <div key={r.id} className="flex items-center gap-3 px-5 py-3">
+                <Laptop className="size-4 shrink-0 text-muted-foreground" />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm font-medium">{r.name}</div>
+                  <div className="truncate text-xs text-muted-foreground">{OS[r.platform] ?? r.platform} {r.arch}{r.apps.length > 0 && `, builds ${r.apps.join(', ')}`}</div>
+                </div>
+                <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><span className={cn('size-1.5 rounded-full', r.online ? 'bg-emerald-500' : 'bg-muted-foreground/50')} />{r.online ? 'Online' : `Last seen ${fmtAgo(r.lastSeen)}`}</span>
+                <Button size="icon-sm" variant="ghost" aria-label={`Remove runner ${r.name}`} onClick={() => setOpen({ kind: 'runner', runner: r })}><Trash2 className="text-red-500" /></Button>
+              </div>
+            ))}
+          </Card>
+        </div>
+      )}
+      <AddRunner open={adding} onClose={() => setAdding(false)} runners={data?.runners ?? []} />
+      {app && open?.kind === 'deploy' && <DeployDialog app={app} onClose={close} onStarted={setJob} />}
+      {app && open?.kind === 'env' && <EnvDialog app={app} onClose={close} />}
+      {app && open?.kind === 'releases' && <ReleasesDialog app={app} onClose={close} onStarted={setJob} />}
+      {app && open?.kind === 'delete' && <ConfirmDelete title={`Delete ${app.name}?`} name={app.name} onClose={() => { close(); refresh() }} onConfirm={(confirm) => post(`/api/apps/${app.name}/delete`, { confirm })}>Stops the app and permanently removes <span className="font-mono">{app.path}</span>, including its environment and stored files.</ConfirmDelete>}
+      {open?.kind === 'runner' && <ConfirmDelete title={`Remove ${open.runner.name}?`} name={open.runner.name} onClose={close} onConfirm={() => post(`/api/runners/${open.runner.id}/delete`)}>It can no longer deploy to this server. Apps that are already running stay up.</ConfirmDelete>}
+      <JobDialog jobId={job} onClose={() => setJob(null)} onFinished={() => { reload(); refresh() }} />
+    </section>
+  )
+}

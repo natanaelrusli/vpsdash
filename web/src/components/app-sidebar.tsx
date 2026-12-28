@@ -1,5 +1,5 @@
 import { NavLink, useLocation } from 'react-router'
-import { Activity, ArrowDownUp, Bell, ChartLine, FolderGit2, History, Globe, ListChecks, LayoutDashboard, LogOut, ScrollText, Server, ShieldCheck, TerminalSquare } from 'lucide-react'
+import { Activity, ArrowDownUp, Bell, ChartLine, FolderGit2, History, Globe, ListChecks, LayoutDashboard, LogOut, Package, ScrollText, Server, ShieldCheck, TerminalSquare } from 'lucide-react'
 import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarMenu, SidebarMenuBadge, SidebarMenuButton, SidebarMenuItem, SidebarRail, useSidebar } from '@/components/ui/sidebar'
 import { needsAttention } from '@/components/status-banner'
 import { useDashboard } from '@/hooks/use-dashboard'
@@ -21,6 +21,7 @@ const NETWORK: NavItem[] = [
   { to: '/security', title: 'Security', icon: ShieldCheck, words: 'firewall updates ports' },
 ]
 const WORK: NavItem[] = [
+  { to: '/apps', title: 'Apps', icon: Package, words: 'runner deploy build mac release rollback environment' },
   { to: '/projects', title: 'Projects', icon: FolderGit2, words: 'git clone' },
   { to: '/terminal', title: 'Terminal', icon: TerminalSquare, words: 'shell tmux' },
   { to: '/tasks', title: 'Tasks', icon: ListChecks, words: 'background commands' },
