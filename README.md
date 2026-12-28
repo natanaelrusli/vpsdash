@@ -2,7 +2,7 @@
 
 Small web console for monitoring and managing a single VPS: services (restart/deploy/rollback), 90 days of CPU, memory, disk
 and per-service history, live processes, journal search, alerts with editable thresholds and mutes, backups with restore and
-off-site copy, subdomains + aliases with HTTPS, certificate and uptime monitoring, bandwidth, firewall/updates overview, git
+off-site copy, app deploys built on your own machine, subdomains + aliases with HTTPS, certificate and uptime monitoring, bandwidth, firewall/updates overview, git
 projects and a web terminal. `Ctrl/⌘ K` jumps to any page or service. Zero-dependency Node server (`server.js` + modules) with a React/Vite frontend in `web/`.
 
 ## Setup
@@ -17,34 +17,84 @@ The reverse proxy must forward websocket upgrades (`Upgrade`/`Connection` header
 Runtime state lives in `data/` (gitignored).
 
 ## Build on your Mac, run on the VPS
-Works like GitLab Runner: a small agent on your Mac builds your web apps and uploads the result; the VPS installs it, switches over and
-checks that it answers. The Mac only makes outgoing connections, so no port forwarding is needed.
+Works like GitLab Runner: a small agent on your Mac (or a Linux machine) builds your web apps and uploads the result; the VPS installs it,
+switches over and checks that it answers. The Mac only makes outgoing connections, so it needs no port forwarding.
 
-1. In the dashboard open **Apps → Add runner** and run the command it shows on the Mac (needs Node 20+). It installs the `vpsdash` command,
-   registers the Mac and starts a background agent (launchd; systemd on Linux).
-2. In your project: `vpsdash init` detects the framework and writes `vpsdash.json`. Check it, and set secrets under **Apps → Environment**.
-3. `vpsdash deploy` builds the folder as it is, uncommitted changes included. Or press **Deploy** in the dashboard: the Mac then builds a
-   pushed branch, tag or commit in a clean copy (commit `vpsdash.json` for this).
+```
+Mac: git checkout → build → pack ──HTTPS──▶ VPS: unpack → install → release → switch → health check
+                                                                               └─ fails? previous release comes back
+```
 
-After the first deploy the app is a normal service: logs, metrics, domains with HTTPS, backups and alerts all work.
+### Install the runner
+Needs Node 20+ (`brew install node`) and a dashboard reachable over HTTPS.
 
+1. In the dashboard open **Apps → Add runner**, copy the command and run it in a terminal on the Mac:
+   ```bash
+   curl -fsSL https://dash.example.com/cli/install.sh | sh -s -- --url https://dash.example.com --token vdr_…
+   ```
+   It installs the `vpsdash` command (no sudo), registers the machine and starts a background agent at login (launchd; a systemd user
+   service on Linux). The token works once and expires after an hour.
+2. Check it with `vpsdash status`.
+
+### Deploy an app
+```bash
+cd ~/code/my-app
+vpsdash init      # detects Node, Python or Go and writes vpsdash.json; check the commands
+vpsdash deploy    # builds this folder, uncommitted changes included, and deploys it
+```
+Set secrets such as `DATABASE_URL` under **Apps → Environment** before the first deploy. After it, the app is a normal service: logs, metrics,
+domains with HTTPS (**Services → Domains**), backups and alerts all work.
+
+The **Deploy** button in the dashboard makes the runner build a pushed branch, tag or commit in a clean copy, without touching your working
+folder. Commit and push `vpsdash.json` for this.
+
+### vpsdash.json
 ```jsonc
 {
   "app": "shop",
-  "build": "npm ci && npm run build",  // on the Mac
-  "install": "npm ci --omit=dev",      // on the VPS: a Mac's node_modules does not run on Linux, so it is never uploaded
+  "build": "npm ci && npm run build",     // on the Mac
+  "install": "npm ci --omit=dev",         // on the VPS: a Mac's node_modules does not run on Linux, so it is never uploaded
   "release": "npx prisma migrate deploy", // on the VPS, before switching over (optional)
-  "start": "npm start",                // on the VPS; must listen on $PORT
-  "health": "/",                       // must answer 2xx/3xx, or false to skip
-  "persist": ["data"],                 // folders that survive deploys (SQLite, uploads)
-  "exclude": ["docs"]                  // extra paths not to upload
+  "start": "npm start",                   // on the VPS; must listen on $PORT
+  "health": "/",                          // must answer 2xx/3xx, or false to skip
+  "persist": ["data"],                    // folders that survive deploys (SQLite, uploads)
+  "exclude": ["docs"]                     // extra paths not to upload
 }
 ```
-If the health check fails, the previous release comes back automatically (database changes from `release` are not undone). The last 4
-releases are kept for one-click rollback. Apps live in `~/apps` (`appsDir` in `config.json`) and run as `vpsdash-app-<name>`.
+The file is plain JSON; leave the comments out. `.env`, `.env.local` and `.env.*.local` are never uploaded. A git-ignored `.env.production` is
+used for the build on the Mac, for values like `VITE_*` or `NEXT_PUBLIC_*`, but not uploaded either.
 
-**Trust:** a registered runner can run code on the VPS as the dashboard's user, so only register machines you trust. The other way round the
-dashboard sends no commands; it can only ask the Mac to build a project you linked there, at a ref from that project's own `origin`.
+### Commands
+| Command | |
+| --- | --- |
+| `vpsdash init [name]` | link the project in this folder and write `vpsdash.json` |
+| `vpsdash deploy` | build this folder and deploy it |
+| `vpsdash apps` | list the apps on the server |
+| `vpsdash status` | connection, background agent and linked projects |
+| `vpsdash install` / `uninstall` | start or remove the background agent |
+| `vpsdash run` | run the agent in the foreground |
+| `vpsdash update` | get the latest version from the dashboard |
+| `vpsdash set-url <url>` | the dashboard moved to another address |
+| `vpsdash unlink <name>` | stop building an app on this machine |
+| `vpsdash unregister` | disconnect this machine |
+
+### Releases and rollback
+If the health check fails, the previous release comes back automatically (database changes made by `release` are not undone). The last 4
+releases are kept; switch between them under **Apps → Releases**. Apps live in `~/apps` (`appsDir` in `config.json`) and run as the systemd
+unit `vpsdash-app-<name>`.
+
+### Troubleshooting
+- **Runner offline:** run `vpsdash status`, then look at `~/.vpsdash/runner.log` (Linux: `journalctl --user -u vpsdash-runner`).
+  `vpsdash install` restarts the agent. A sleeping Mac is offline.
+- **Works with `vpsdash deploy` but not from the dashboard:** macOS keeps background programs out of Documents, Desktop and Downloads. Move the
+  project elsewhere, e.g. `~/code`, and run `vpsdash init` there again.
+- **`npm` or another tool is not found in dashboard deploys:** the agent keeps the PATH from when it was installed; run `vpsdash install` again.
+- **Health check failed:** the app must listen on `$PORT`, and the `health` path must answer 2xx or 3xx. The deploy output includes the app's log.
+- **Frontend-only sites** need a start command too, e.g. a small static file server.
+
+### Trust
+A registered runner can run code on the VPS as the dashboard's user, so only register machines you trust. The other way round the dashboard
+sends no commands; it can only ask the Mac to build a project you linked there, at a ref from that project's own `origin`.
 
 ## Versions & releases
 The app version lives in `package.json` (semver) and is shown at the bottom of the sidebar, e.g. `v0.1.0`
