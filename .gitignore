@@ -1,5 +1,6 @@
 # secrets & machine-specific state
 config.json
+config.json.bak*
 .initial-password
 .tunnel-url
 data/

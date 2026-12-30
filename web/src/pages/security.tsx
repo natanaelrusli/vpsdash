@@ -7,6 +7,7 @@ import { Card } from '@/components/ui/card'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { PasskeysCard } from '@/components/passkeys-card'
 import { JobDialog } from '@/components/job-dialog'
 import { usePoll } from '@/hooks/use-poll'
 import { api } from '@/lib/api'
@@ -40,7 +41,7 @@ export default function Security() {
     <section className="space-y-6">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Security</h1>
-        <p className="text-sm text-muted-foreground">Firewall and exposed ports, pending updates, and SSH access on this server.</p>
+        <p className="text-sm text-muted-foreground">Firewall and exposed ports, pending updates, SSH access, and passkeys for this dashboard.</p>
       </div>
 
       {warnings.length > 0 && (
@@ -83,6 +84,8 @@ export default function Security() {
           </>)}
         </Card>
       </div>
+
+      <PasskeysCard />
 
       <div>
         <div className="mb-3 flex flex-wrap items-center gap-2">

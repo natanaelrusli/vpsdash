@@ -18,7 +18,7 @@ const MONITOR: NavItem[] = [
 const NETWORK: NavItem[] = [
   { to: '/domains', title: 'Domains', icon: Globe, words: 'uptime certificates https' },
   { to: '/bandwidth', title: 'Bandwidth', icon: ArrowDownUp, words: 'network traffic quota' },
-  { to: '/security', title: 'Security', icon: ShieldCheck, words: 'firewall updates ports' },
+  { to: '/security', title: 'Security', icon: ShieldCheck, words: 'firewall updates ports passkey fingerprint login' },
 ]
 const WORK: NavItem[] = [
   { to: '/apps', title: 'Apps', icon: Package, words: 'runner deploy build mac release rollback environment' },

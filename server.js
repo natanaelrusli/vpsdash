@@ -453,10 +453,18 @@ setTimeout(autoBackups, 60000).unref(); setInterval(autoBackups, 30 * 60e3).unre
 
 // ---------- auth ----------
 const sessions = new Map(); // token -> expiry
+const passkeySessions = new Map(); // token -> id of the passkey that opened it, so removing the passkey ends the session
 const fails = new Map();    // ip -> {n, until}
 const SESSION_MS = 12 * 3600e3;
 const cookie = (req) => Object.fromEntries((req.headers.cookie || '').split(/;\s*/).filter(Boolean).map((c) => { const i = c.indexOf('='); return [c.slice(0, i), c.slice(i + 1)]; }));
 const authed = (req) => { const t = cookie(req).vd; const e = t && sessions.get(t); if (e && e > Date.now()) return t; if (t) sessions.delete(t); return null; };
+function openSession(req, res, passkey) {
+  const now = Date.now(); for (const [t, e] of sessions) if (e < now) { sessions.delete(t); passkeySessions.delete(t); }
+  const t = crypto.randomBytes(32).toString('hex'); sessions.set(t, now + SESSION_MS); if (passkey) passkeySessions.set(t, passkey);
+  const secure = req.headers['x-forwarded-proto'] === 'https' || req.headers['cf-visitor'] ? '; Secure' : '';
+  return send(res, 200, { ok: true }, { 'Set-Cookie': `vd=${t}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure}` });
+}
+const passkeys = require('./passkeys')({ loadJson, saveJson, audit });
 const clientIp = (req) => req.headers['cf-connecting-ip'] || req.socket.remoteAddress;
 
 // ---------- http ----------
@@ -514,15 +522,20 @@ const server = http.createServer(async (req, res) => {
       const { password } = await readBody(req);
       if (typeof password === 'string' && checkPw(password, conf.passwordHash)) {
         fails.delete(ip);
-        const t = crypto.randomBytes(32).toString('hex'); sessions.set(t, Date.now() + SESSION_MS);
         audit(ip, 'login ok');
-        const secure = req.headers['x-forwarded-proto'] === 'https' || req.headers['cf-visitor'] ? '; Secure' : '';
-        return send(res, 200, { ok: true }, { 'Set-Cookie': `vd=${t}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure}` });
+        return openSession(req, res);
       }
       f.n++; if (f.n >= 5) { f.until = Date.now() + 15 * 60e3; f.n = 0; } fails.set(ip, f);
       audit(ip, 'login FAILED');
       await new Promise((r) => setTimeout(r, 800));
       return send(res, 401, { error: 'Wrong password' });
+    }
+
+    if (p === '/api/login/methods' && req.method === 'GET') return send(res, 200, { passkey: passkeys.available(req) });
+    if (p === '/api/login/passkey/options' && req.method === 'POST') { const r = passkeys.loginOptions(req); return send(res, r.status, r.body); }
+    if (p === '/api/login/passkey' && req.method === 'POST') {
+      const r = passkeys.login(await readBody(req), clientIp(req)); if (r.status !== 200) return send(res, r.status, r.body);
+      fails.delete(clientIp(req)); return openSession(req, res, r.id);
     }
 
     if (p.startsWith('/api/runner/')) return await runners.handle(req, res, url, send); // bearer-token auth of its own
@@ -534,7 +547,17 @@ const server = http.createServer(async (req, res) => {
       const o = req.headers.origin;
       if (req.headers['x-vpsdash'] !== '1' || (o && new URL(o).host !== req.headers.host)) return send(res, 403, { error: 'bad origin' });
     }
-    if (p === '/api/logout' && req.method === 'POST') { sessions.delete(tok); return send(res, 200, { ok: true }, { 'Set-Cookie': 'vd=; Max-Age=0; Path=/' }); }
+    if (p === '/api/logout' && req.method === 'POST') { sessions.delete(tok); passkeySessions.delete(tok); return send(res, 200, { ok: true }, { 'Set-Cookie': 'vd=; Max-Age=0; Path=/' }); }
+
+    // ----- passkeys -----
+    if (p === '/api/passkeys' && req.method === 'GET') return send(res, 200, passkeys.list(req));
+    if (p === '/api/passkeys/options' && req.method === 'POST') { const r = passkeys.registerOptions(req, tok); return send(res, r.status, r.body); }
+    if (p === '/api/passkeys' && req.method === 'POST') { const r = passkeys.register(await readBody(req), tok, clientIp(req)); return send(res, r.status, r.body); }
+    if (p === '/api/passkeys/delete' && req.method === 'POST') {
+      const { id } = await readBody(req); if (!passkeys.remove(id, clientIp(req))) return send(res, 404, { error: 'unknown passkey' });
+      for (const [t, k] of passkeySessions) if (k === id && t !== tok) { sessions.delete(t); passkeySessions.delete(t); } // e.g. a lost phone
+      return send(res, 200, { ok: true });
+    }
 
     if (p === '/api/state' && req.method === 'GET') {
       const [system, services] = await Promise.all([systemInfo(), Promise.all(conf.services.map(serviceInfo))]);

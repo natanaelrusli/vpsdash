@@ -30,6 +30,6 @@ export async function api<T = any>(path: string, init: RequestInit = {}): Promis
     headers: { 'X-Vpsdash': '1', 'Content-Type': 'application/json', ...(init.headers ?? {}) },
   })
   const data = (await r.json().catch(() => ({}))) as T
-  if (r.status === 401 && path !== '/api/login') throw new AuthError('Signed out')
+  if (r.status === 401 && !path.startsWith('/api/login')) throw new AuthError('Signed out')
   return { status: r.status, data }
 }

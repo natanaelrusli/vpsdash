@@ -16,6 +16,14 @@ Needs Node 22+, passwordless `sudo` for systemctl/nginx/certbot/ufw reads, `pyth
 The reverse proxy must forward websocket upgrades (`Upgrade`/`Connection` headers) for `/api/terminal`.
 Runtime state lives in `data/` (gitignored).
 
+## Signing in with a passkey
+After you sign in with the password, the dashboard offers once per device to set up a passkey, so next time a fingerprint, face or screen lock is
+enough. Add, see and remove passkeys under **Security → Passkeys**; removing one also signs out the browsers that used it. The password always
+keeps working.
+
+Passkeys need HTTPS and a domain name, and belong to the address they were made on: after moving the dashboard to another domain, sign in with
+the password and add new ones. The server only stores public keys (`data/passkeys.json`).
+
 ## Claude Code on the VPS
 **Terminal → Claude** (also on every project card and in `Ctrl/⌘ K`) starts [Claude Code](https://code.claude.com/docs) in a folder you pick, anywhere
 inside the home directory, optionally with a first message or continuing the folder's last conversation. Each one is a normal background terminal
