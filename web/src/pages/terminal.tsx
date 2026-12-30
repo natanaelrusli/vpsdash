@@ -4,7 +4,8 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { toast } from 'sonner'
-import { Loader2, Plus, PlugZap, Power, RefreshCw, X } from 'lucide-react'
+import { Loader2, Plus, PlugZap, Power, RefreshCw, Sparkles, X } from 'lucide-react'
+import { ClaudeDialog } from '@/components/claude-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -78,6 +79,10 @@ export default function TerminalPage() {
   const [nonce, setNonce] = useState(0)
   const [st, setSt] = useState<St>('connecting')
   const [create, setCreate] = useState(false)
+  // ?claude=<folder> opens the Claude dialog. Arriving with nothing else, don't also start a shell behind it.
+  const claude = params.get('claude')
+  const idle = claude !== null && !session && !params.get('dir')
+  const setClaude = (d: string | null) => setParams((p) => { const n = new URLSearchParams(p); if (d === null) n.delete('claude'); else { n.set('claude', d); if (dir) n.set('dir', dir) } return n }, { replace: true })
   const known = dirs.some((d) => d.path === dir)
   const open = (s: { name: string; path: string }) => setParams({ session: s.name, dir: s.path })
   async function end(target: { session?: string; dir?: string }) {
@@ -102,6 +107,7 @@ export default function TerminalPage() {
           <Badge variant="secondary" className={cn('h-6 gap-1.5', st === 'open' ? 'bg-emerald-500/15 text-emerald-500' : st === 'closed' ? 'bg-red-500/15 text-red-500' : 'bg-amber-500/15 text-amber-500')}><PlugZap className="size-3" />{st === 'open' ? 'connected' : st}</Badge>
           <Button size="sm" variant="outline" onClick={() => setNonce((n) => n + 1)}><RefreshCw />Reconnect</Button>
           <Button size="sm" variant="outline" onClick={() => end(session ? { session } : { dir })} title="Kill this shell and anything running in it"><Power />End session</Button>
+          <Button size="sm" variant="outline" onClick={() => setClaude(dir)}><Sparkles />Claude</Button>
           <Button size="sm" onClick={() => setCreate(true)}><Plus />New</Button>
         </div>
       </div>
@@ -122,8 +128,9 @@ export default function TerminalPage() {
         </div>
       )}
       <div className="min-h-0 flex-1 overflow-hidden rounded-xl border bg-[#0b0d10] p-2">
-        {dir ? <Term key={`${session}|${dir}`} dir={dir} session={session} nonce={nonce} onState={setSt} /> : null}
+        {dir && !idle ? <Term key={`${session}|${dir}`} dir={dir} session={session} nonce={nonce} onState={setSt} /> : null}
       </div>
+      <ClaudeDialog open={claude !== null} initialDir={claude ?? ''} onClose={() => setClaude(null)} />
       <NewDialog open={create} dirs={dirs} defaultDir={dir} onClose={() => setCreate(false)} onCreated={(name, d, openIt) => { reload(); if (openIt) setParams({ session: name, dir: d }); else toast.success(`"${name}" is running in the background`) }} />
     </section>
   )

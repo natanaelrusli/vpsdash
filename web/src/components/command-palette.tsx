@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
-import { LogOut, RotateCw, ScrollText, Search, SunMoon } from 'lucide-react'
+import { LogOut, RotateCw, ScrollText, Search, Sparkles, SunMoon } from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { NAV } from '@/components/app-sidebar'
@@ -26,6 +26,7 @@ export function CommandPalette({ open, onOpenChange, onSignOut }: { open: boolea
       { id: 'logs' + s.name, group: 'Services', title: `Logs: ${s.label}`, hint: s.unit, words: s.unit, icon: ScrollText, run: () => nav(`/logs?unit=${encodeURIComponent(s.unit)}`) },
       ...(s.actions.includes('restart') ? [{ id: 'restart' + s.name, group: 'Services', title: `Restart ${s.label}…`, hint: s.unit, words: s.unit, icon: RotateCw, run: () => nav(`/services?restart=${s.name}`) }] : []),
     ]),
+    { id: 'claude', group: 'Kuro', title: 'Start Claude Code…', words: 'ai agent session folder', icon: Sparkles, run: () => nav('/terminal?claude=') },
     { id: 'theme', group: 'Kuro', title: resolvedTheme === 'dark' ? 'Use light theme' : 'Use dark theme', words: 'appearance mode', icon: SunMoon, run: () => setTheme(resolvedTheme === 'dark' ? 'light' : 'dark') },
     { id: 'out', group: 'Kuro', title: 'Sign out', words: 'log out logout', icon: LogOut, run: onSignOut },
   ], [data, nav, resolvedTheme, setTheme, onSignOut])

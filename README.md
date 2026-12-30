@@ -3,7 +3,7 @@
 Small web console for monitoring and managing a single VPS: services (restart/deploy/rollback), 90 days of CPU, memory, disk
 and per-service history, live processes, journal search, alerts with editable thresholds and mutes, backups with restore and
 off-site copy, app deploys built on your own machine, subdomains + aliases with HTTPS, certificate and uptime monitoring, bandwidth, firewall/updates overview, git
-projects and a web terminal. `Ctrl/⌘ K` jumps to any page or service. Zero-dependency Node server (`server.js` + modules) with a React/Vite frontend in `web/`.
+projects, a web terminal and Claude Code sessions. `Ctrl/⌘ K` jumps to any page or service. Zero-dependency Node server (`server.js` + modules) with a React/Vite frontend in `web/`.
 
 ## Setup
 ```bash
@@ -15,6 +15,14 @@ node server.js            # listens on 127.0.0.1:4100; put nginx/HTTPS in front
 Needs Node 22+, passwordless `sudo` for systemctl/nginx/certbot/ufw reads, `python3` + `tmux` for the terminal.
 The reverse proxy must forward websocket upgrades (`Upgrade`/`Connection` headers) for `/api/terminal`.
 Runtime state lives in `data/` (gitignored).
+
+## Claude Code on the VPS
+**Terminal → Claude** (also on every project card and in `Ctrl/⌘ K`) starts [Claude Code](https://code.claude.com/docs) in a folder you pick, anywhere
+inside the home directory, optionally with a first message or continuing the folder's last conversation. Each one is a normal background terminal
+named `claude-<folder>`: it keeps working when you close the browser, and you can run several at once, memory permitting. Claude Code has to be
+installed for the dashboard's user; it asks you to sign in, and to trust a new folder, in the terminal itself.
+
+Terminals survive a restart of the dashboard only if the user has a systemd session at boot: `sudo loginctl enable-linger <user>`.
 
 ## Build on your Mac, run on the VPS
 Works like GitLab Runner: a small agent on your Mac (or a Linux machine) builds your web apps and uploads the result; the VPS installs it,

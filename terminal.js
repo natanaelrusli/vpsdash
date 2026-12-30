@@ -20,7 +20,17 @@ module.exports = function terminal({ server, isAuthed, run, audit, clientIp }) {
   const allowedDir = (d) => { try { const r = fs.realpathSync(d); return (r === HOME || r.startsWith(HOME + path.sep)) && fs.statSync(r).isDirectory() ? r : null; } catch { return null; } };
   let live = 0;
 
-  server.on('upgrade', (req, socket) => {
+  // Everything in the dashboard's own cgroup dies when its service restarts, so the tmux server gets a systemd scope of its own.
+  // Without a systemd user session this does nothing, and tmux starts inside the service as a fallback.
+  let starting = null;
+  const ensureTmux = () => starting ??= (async () => {
+    if ((await run('tmux', ['list-sessions'])).ok) return;
+    const env = { ...process.env, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}` };
+    await run('systemd-run', ['--user', '--scope', '--quiet', '--collect', 'tmux', 'start-server', ';', 'set-option', '-s', 'exit-empty', 'off'], { env, timeout: 8000 });
+  })().finally(() => { starting = null; });
+
+  server.on('upgrade', async (req, socket) => {
+    socket.on('error', () => {}); // the browser may leave while tmux starts
     const url = new URL(req.url, 'http://x');
     const deny = (code, msg) => { socket.write(`HTTP/1.1 ${code} ${msg}\r\nConnection: close\r\n\r\n`); socket.destroy(); };
     if (url.pathname !== '/api/terminal') return deny(404, 'Not Found');
@@ -31,6 +41,8 @@ module.exports = function terminal({ server, isAuthed, run, audit, clientIp }) {
     if (!dir) return deny(400, 'Bad directory');
     if (live >= 8) return deny(429, 'Too many terminals');
     const key = req.headers['sec-websocket-key']; if (!key) return deny(400, 'Bad Request');
+    await ensureTmux();
+    if (socket.destroyed) return;
     socket.write(['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade', `Sec-WebSocket-Accept: ${crypto.createHash('sha1').update(key + GUID).digest('base64')}`, '', ''].join('\r\n'));
     socket.setNoDelay(true);
 
@@ -89,19 +101,26 @@ module.exports = function terminal({ server, isAuthed, run, audit, clientIp }) {
     const rows = r.stdout.split('\n').filter((l) => l.startsWith('vd-')).map((l) => { const [name, p, att, created] = l.split('\t'); return { name: name.slice(3), path: p, attached: +att, created: +created * 1000 }; });
     return Promise.all(rows.map(async (x) => ({ ...x, preview: (await lastLine('vd-' + x.name)).slice(0, 160) })));
   };
-  // Create a detached session; with a command it runs in the background and the shell stays open afterwards.
+  // Start a detached session running argv (a login shell when empty).
+  const launch = async (name, dir, argv, who, note = '') => {
+    await ensureTmux();
+    // tmux takes a ';' at the end of an argument as its own command separator
+    const args = ['new-session', '-d', '-s', 'vd-' + name, '-c', dir, ...argv].map((a) => a.replace(/;$/, '\\;'));
+    const r = await run('tmux', args);
+    if (!r.ok) return { status: /duplicate/.test(r.stderr) ? 409 : 500, body: { error: /duplicate/.test(r.stderr) ? `A terminal named "${name}" already exists` : (r.stderr || 'could not start tmux').trim() } };
+    await run('tmux', ['set-option', '-t', 'vd-' + name, 'status', 'off']); await run('tmux', ['set-option', '-t', 'vd-' + name, 'mouse', 'on']);
+    audit(who, `terminal create ${name}${note}`);
+    return { status: 200, body: { ok: true } };
+  };
+  // A named terminal; with a command it runs in the background and the shell stays open afterwards.
   const create = async ({ name, dir, command }, who) => {
     if (!NAME_RE.test(String(name || ''))) return { status: 400, body: { error: 'Name: letters, digits, - and _ (max 40)' } };
     const d = allowedDir(dir || HOME); if (!d) return { status: 400, body: { error: 'Folder must exist inside the home directory' } };
     const cmd = String(command || '').trim(); if (cmd.length > 4000) return { status: 400, body: { error: 'Command too long' } };
-    const args = ['new-session', '-d', '-s', 'vd-' + name, '-c', d, ...(cmd ? ['bash', '-lc', `${cmd}\n\nexec bash -l`] : [])];
-    const r = await run('tmux', args);
-    if (!r.ok) return { status: /duplicate/.test(r.stderr) ? 409 : 500, body: { error: /duplicate/.test(r.stderr) ? `A terminal named "${name}" already exists` : (r.stderr || 'could not start tmux').trim() } };
-    await run('tmux', ['set-option', '-t', 'vd-' + name, 'status', 'off']); await run('tmux', ['set-option', '-t', 'vd-' + name, 'mouse', 'on']);
-    audit(who, `terminal create ${name}${cmd ? ' (command)' : ''}`);
-    return { status: 200, body: { ok: true } };
+    return launch(name, d, cmd ? ['bash', '-lc', `${cmd}\n\nexec bash -l`] : [], who, cmd ? ' (command)' : '');
   };
-  const killSession = async (name) => NAME_RE.test(String(name)) && (await run('tmux', ['kill-session', '-t', 'vd-' + name])).ok;
+  // '=' asks for the exact name; otherwise tmux falls back to any session that starts with it
+  const killSession = async (name) => NAME_RE.test(String(name)) && (await run('tmux', ['kill-session', '-t', '=vd-' + name])).ok;
   const kill = async (dir) => { const d = allowedDir(dir); if (!d) return false; return (await run('tmux', ['kill-session', '-t', sessionName(d)])).ok; };
-  return { sessions, create, killSession, kill, allowedDir };
+  return { sessions, launch, create, killSession, kill, allowedDir };
 };

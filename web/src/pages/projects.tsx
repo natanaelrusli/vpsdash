@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router'
 import { toast } from 'sonner'
-import { ArrowDownToLine, Download, FolderGit2, GitBranch, GitFork, Loader2, Plus, Settings2, TerminalSquare, Trash2 } from 'lucide-react'
+import { ArrowDownToLine, Download, FolderGit2, GitBranch, GitFork, Loader2, Plus, Settings2, Sparkles, TerminalSquare, Trash2 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -9,6 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
+import { ClaudeDialog } from '@/components/claude-dialog'
 import { JobDialog } from '@/components/job-dialog'
 import { usePoll } from '@/hooks/use-poll'
 import { api } from '@/lib/api'
@@ -99,6 +100,7 @@ export default function Projects() {
   const nav = useNavigate()
   const [clone, setClone] = useState(false); const [job, setJob] = useState<string | null>(null)
   const [setup, setSetup] = useState<Project | null>(null); const [del, setDel] = useState<Project | null>(null)
+  const [claude, setClaude] = useState<string | null>(null)
   const [pulling, setPulling] = useState<string | null>(null)
   async function pull(p: Project) {
     setPulling(p.name)
@@ -149,6 +151,7 @@ export default function Projects() {
               ) : <div className="text-xs text-muted-foreground">Not a git repository</div>}
               <div className="mt-auto flex flex-wrap items-center gap-1.5 border-t pt-3">
                 <Button size="sm" onClick={() => nav(`/terminal?dir=${encodeURIComponent(p.path)}`)}><TerminalSquare />Terminal</Button>
+                <Button size="sm" variant="outline" onClick={() => setClaude(p.path)}><Sparkles />Claude</Button>
                 <Button size="sm" variant="outline" onClick={() => setSetup(p)}><Settings2 />Setup</Button>
                 {p.git && <Button size="sm" variant="outline" disabled={pulling === p.name} onClick={() => pull(p)}>{pulling === p.name ? <Loader2 className="animate-spin" /> : <ArrowDownToLine />}Pull</Button>}
                 <Button size="icon-sm" variant="ghost" className="ml-auto" aria-label={`Delete ${p.name}`} onClick={() => setDel(p)}><Trash2 className="text-red-500" /></Button>
@@ -157,6 +160,7 @@ export default function Projects() {
           ))}
         </div>}
       <CloneDialog open={clone} onClose={() => setClone(false)} onStarted={setJob} />
+      <ClaudeDialog open={claude !== null} initialDir={claude ?? ''} onClose={() => setClaude(null)} />
       <SetupDialog p={setup} onClose={() => setSetup(null)} onStarted={setJob} />
       <DeleteDialog p={del} onClose={() => setDel(null)} onDeleted={reload} />
       <JobDialog jobId={job} onClose={() => setJob(null)} onFinished={() => reload()} />

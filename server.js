@@ -728,6 +728,9 @@ const server = http.createServer(async (req, res) => {
     }
     // ----- background terminals -----
     if (p === '/api/terminal/sessions' && req.method === 'POST') { const r = await term.create(await readBody(req), clientIp(req)); return send(res, r.status, r.body); }
+    // ----- Claude Code -----
+    if (p === '/api/claude/folders' && req.method === 'GET') { const r = claude.folders(url.searchParams.get('dir')); return send(res, r.status, r.body); }
+    if (p === '/api/claude/start' && req.method === 'POST') { const r = await claude.start(await readBody(req, 40000), clientIp(req)); return send(res, r.status, r.body); }
     // ----- terminal helpers -----
     if (p === '/api/terminal/dirs' && req.method === 'GET') return send(res, 200, { dirs: projects.termDirs(), sessions: await term.sessions() });
     if (p === '/api/terminal/kill' && req.method === 'POST') { const b = await readBody(req); return send(res, 200, { ok: b.session ? await term.killSession(b.session) : await term.kill(String(b.dir || '')) }); }
@@ -735,6 +738,7 @@ const server = http.createServer(async (req, res) => {
   } catch (e) { if (res.headersSent) return; if (e.status) return send(res, e.status, { error: e.message }); console.error(e); send(res, 500, { error: 'server error' }); }
 });
 const term = require('./terminal')({ server, isAuthed: authed, run, audit, clientIp });
+const claude = require('./claude')({ term });
 server.listen(conf.port || 4100, conf.host || '127.0.0.1', () => console.log(`vpsdash on ${conf.host || '127.0.0.1'}:${conf.port || 4100}`));
 // Exit through process.exit so the 'exit' handlers save buffered metrics and uptime data (a bare signal skips them).
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
