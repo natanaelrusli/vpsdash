@@ -16,7 +16,7 @@ const MONITOR: NavItem[] = [
   { to: '/alerts', title: 'Alerts', icon: Bell, words: 'notifications telegram webhook thresholds mute' },
 ]
 const NETWORK: NavItem[] = [
-  { to: '/domains', title: 'Domains', icon: Globe, words: 'uptime certificates https' },
+  { to: '/domains', title: 'Domains', icon: Globe, words: 'uptime certificates https pull deploy latest site' },
   { to: '/bandwidth', title: 'Bandwidth', icon: ArrowDownUp, words: 'network traffic quota' },
   { to: '/security', title: 'Security', icon: ShieldCheck, words: 'firewall updates ports passkey fingerprint login' },
 ]

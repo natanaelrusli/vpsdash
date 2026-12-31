@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { SiteDeploys } from '@/components/site-deploys'
 import { UptimeMonitors } from '@/components/uptime-monitors'
 import { JobDialog } from '@/components/job-dialog'
 import { usePoll } from '@/hooks/use-poll'
@@ -29,8 +30,10 @@ export default function Domains() {
     <section className="space-y-6">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Domains &amp; certificates</h1>
-        <p className="text-sm text-muted-foreground">HTTPS certificate expiry and public uptime for every domain served from this machine. Assign subdomains from the <Link to="/services" className="underline">Services</Link> page (⋯ → Domains).</p>
+        <p className="text-sm text-muted-foreground">Deploy the project behind each domain, and see its public uptime and HTTPS certificate. Assign subdomains from the <Link to="/services" className="underline">Services</Link> page (⋯ → Domains).</p>
       </div>
+
+      <SiteDeploys />
 
       <div>
         <h2 className="mb-3 text-[15px] font-semibold">Public uptime</h2>

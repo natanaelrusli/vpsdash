@@ -146,6 +146,9 @@ module.exports = function domains({ conf, run, DATA, loadJson, saveJson, audit, 
     return { host: d.host, kind: d.kind, tls: !!(p && (p.certHosts || []).includes(d.host)) };
   });
 
+  /** The service a hostname was assigned to in the dashboard, if it was. */
+  const serviceOf = (host) => { const d = db.find((x) => x.host === host), p = d && (d.kind === 'primary' ? d : find(d.primary)); return p ? p.service : null; };
+
   // ---------- mutations ----------
   async function validateHost(raw, selfFile) {
     const host = normHost(raw);
@@ -222,5 +225,5 @@ module.exports = function domains({ conf, run, DATA, loadJson, saveJson, audit, 
     return c.ok ? { status: 200, body: { ok: true, output: c.output } } : { status: 200, body: { ok: false, error: c.error, output: c.output } };
   });
 
-  return { hosts: () => db.map((d) => d.host), forService, summary, addPrimary, addAlias, update, remove, issueCert, serverIp };
+  return { hosts: () => db.map((d) => d.host), forService, summary, serviceOf, addPrimary, addAlias, update, remove, issueCert, serverIp };
 };

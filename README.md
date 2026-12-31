@@ -2,7 +2,7 @@
 
 Small web console for monitoring and managing a single VPS: services (restart/deploy/rollback), 90 days of CPU, memory, disk
 and per-service history, live processes, journal search, alerts with editable thresholds and mutes, backups with restore and
-off-site copy, app deploys built on your own machine, subdomains + aliases with HTTPS, certificate and uptime monitoring, bandwidth, firewall/updates overview, git
+off-site copy, app deploys built on your own machine, pull-and-deploy for the project behind each domain, subdomains + aliases with HTTPS, certificate and uptime monitoring, bandwidth, firewall/updates overview, git
 projects, a web terminal and Claude Code sessions. `Ctrl/⌘ K` jumps to any page or service. Zero-dependency Node server (`server.js` + modules) with a React/Vite frontend in `web/`.
 
 ## Setup
@@ -12,7 +12,7 @@ node server.js passwd '<password, 8+ chars>'
 (cd web && npm ci && npm run build)
 node server.js            # listens on 127.0.0.1:4100; put nginx/HTTPS in front
 ```
-Needs Node 22+, passwordless `sudo` for systemctl/nginx/certbot/ufw reads, `python3` + `tmux` for the terminal.
+Needs Node 22+, passwordless `sudo` for systemctl/nginx/certbot/ufw reads, `python3` + `tmux` for the terminal, `rsync` to deploy static sites.
 The reverse proxy must forward websocket upgrades (`Upgrade`/`Connection` headers) for `/api/terminal`.
 Runtime state lives in `data/` (gitignored).
 
@@ -31,6 +31,21 @@ named `claude-<folder>`: it keeps working when you close the browser, and you ca
 installed for the dashboard's user; it asks you to sign in, and to trust a new folder, in the terminal itself.
 
 Terminals survive a restart of the dashboard only if the user has a systemd session at boot: `sudo loginctl enable-linger <user>`.
+
+## Deploy the project behind a domain
+**Domains → Projects** lists every domain nginx serves here, the project behind it and whether its git remote has newer commits (checked every
+5 minutes while the page is open). **Pull and deploy** puts the newest version live. How depends on the project:
+
+| Project | What happens |
+| --- | --- |
+| Service with a `deployApp` in `config.json` | `vpsctl deploy` pulls, builds and restarts it |
+| App from a runner (see below) | the runner builds the newest pushed commit of the default branch |
+| Any other service, or a folder of static files | press **Link project** once and choose its git checkout and build command |
+
+A linked project is pulled (fast-forward only), built, migrated if you set a migration command, and then its service restarts, or its build output
+is copied to the folder nginx serves. If the build, the restart or the health check fails, the previous commit goes back live; migrations are not
+undone. The service's database is backed up first if it has backups set up. Copying doesn't delete files the new build no longer has. Links are
+kept in `data/sites.json`; the checkout must be inside the home directory and on a branch that follows `origin`.
 
 ## Build on your Mac, run on the VPS
 Works like GitLab Runner: a small agent on your Mac (or a Linux machine) builds your web apps and uploads the result; the VPS installs it,

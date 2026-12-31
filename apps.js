@@ -83,10 +83,11 @@ module.exports = function apps({ conf, run, loadJson, saveJson, persistConf, aud
     return null;
   }
 
+  /** Run a command in a login shell. `env.VPSDASH_BIN` goes first on the PATH, which the login profile would otherwise reset. */
   function shell(command, cwd, env, log, timeout = 15 * 60e3) {
     return new Promise((resolve) => {
       log(`$ ${command}\n`);
-      const p = spawn('bash', ['-lc', command], { cwd, env: { ...process.env, NODE_ENV: 'production', ...env }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      const p = spawn('bash', ['-lc', (env.VPSDASH_BIN ? 'PATH="$VPSDASH_BIN:$PATH"\n' : '') + command], { cwd, env: { ...process.env, NODE_ENV: 'production', ...env }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
       p.stdout.on('data', (d) => log(d.toString())); p.stderr.on('data', (d) => log(d.toString()));
       const t = setTimeout(() => { log('\n[timed out]\n'); try { process.kill(-p.pid, 'SIGKILL'); } catch {} }, timeout);
       p.on('error', (e) => { clearTimeout(t); log(`[failed to start: ${e.message}]\n`); resolve(false); });
@@ -322,5 +323,5 @@ WantedBy=multi-user.target
   const url = (name) => { const d = doms.summary(name).find((x) => x.kind === 'primary'); return d ? `${d.tls ? 'https' : 'http'}://${d.host}` : null; };
   const version = (name) => { const a = get(name), r = a && a.releases.find((x) => x.id === a.current), m = r && r.meta; return m && m.sha ? { tag: '', ahead: 0, sha: m.sha, branch: m.branch || '' } : null; };
 
-  return { databaseProblem, databaseInfo, addDatabase, migrate, dbName: (name) => { const a = get(name); return a && a.db && a.db.type === 'postgres' ? a.db.name : null; }, get, create, setEnv, readEnv, checkManifest, deploy, rollback, remove, list, url, version };
+  return { shell, databaseProblem, databaseInfo, addDatabase, migrate, dbName: (name) => { const a = get(name); return a && a.db && a.db.type === 'postgres' ? a.db.name : null; }, get, create, setEnv, readEnv, checkManifest, deploy, rollback, remove, list, url, version };
 };

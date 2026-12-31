@@ -51,6 +51,14 @@ const run = (cmd, args, opts = {}) => new Promise((resolve) => {
   execFile(cmd, args, { timeout: 15000, maxBuffer: 4 * 1024 * 1024, ...opts }, (err, stdout, stderr) =>
     resolve({ ok: !err, code: err && err.code, stdout: stdout || '', stderr: stderr || '' }));
 });
+/** Like run(), but also passes the output on while the command is running. */
+const runLive = (cmd, args, { timeout, ...opts }, log) => new Promise((resolve) => {
+  const p = spawn(cmd, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe'] }); const got = { stdout: '', stderr: '' };
+  for (const k of ['stdout', 'stderr']) p[k].on('data', (d) => { got[k] += d; log(d.toString()); });
+  const t = setTimeout(() => { log('\n[timed out]\n'); p.kill('SIGTERM'); }, timeout);
+  p.on('error', (e) => { clearTimeout(t); log(`${e.message}\n`); resolve({ ok: false, code: e.code, ...got }); });
+  p.on('close', (code) => { clearTimeout(t); resolve({ ok: code === 0, code, ...got }); });
+});
 const byName = (n) => conf.services.find((s) => s.name === n);
 
 // ---------- system metrics (sampled in background by metrics.js) ----------
@@ -394,10 +402,12 @@ async function doAction(s, action, who, opts = {}) {
       let backup = null;
       if (s.backup && opts.backup !== false) {
         const b = await makeBackup(s, 'pre-deploy');
-        if (!b.ok) { addHistory({ app: s.name, kind: opts.rollback ? 'rollback' : 'deploy', ref: ref || 'latest', from, to: from, ok: false, who, note: 'aborted: backup failed: ' + b.error }); return { status: 200, body: { ok: false, output: `Deploy aborted: pre-deploy backup failed (${b.error}). Nothing was changed.` } }; }
-        backup = b.file;
+        if (!b.ok) { addHistory({ app: s.name, kind: opts.rollback ? 'rollback' : 'deploy', ref: ref || 'latest', from, to: from, ok: false, who, note: 'aborted: backup failed: ' + b.error }); if (opts.log) opts.log(`Deploy aborted: pre-deploy backup failed (${b.error}). Nothing was changed.\n`); return { status: 200, body: { ok: false, output: `Deploy aborted: pre-deploy backup failed (${b.error}). Nothing was changed.` } }; }
+        backup = b.file; if (opts.log) opts.log(`Backup before deploy: ${backup}\n`);
       }
-      const r = await run(conf.vpsctl || 'vpsctl', ['deploy', s.deployApp, ...(ref ? ['--ref', ref] : [])], { timeout: 600000, env: VPSCTL_ENV() });
+      await sites.settled(appDir(s.deployApp));
+      const args = ['deploy', s.deployApp, ...(ref ? ['--ref', ref] : []), ...(opts.force ? ['--force'] : [])], how = { timeout: 600000, env: VPSCTL_ENV() };
+      const r = await (opts.log ? runLive(conf.vpsctl || 'vpsctl', args, how, opts.log) : run(conf.vpsctl || 'vpsctl', args, how));
       const out = (r.stdout + r.stderr);
       vcache.delete(s.deployApp);
       const to = await runningVersion(s.deployApp);
@@ -428,6 +438,7 @@ const tasks = require('./tasks')({ DATA, loadJson, saveJson, audit, pushAlert })
 const databases = require('./databases')({ jobs });
 const apps = require('./apps')({ databases, conf, run, loadJson, saveJson, persistConf, audit, busy, probe, makeBackup, pushAlert, doms, byName });
 const runners = require('./runners')({ DATA, loadJson, saveJson, audit, jobs, apps });
+const sites = require('./sites')({ conf, run, DATA, loadJson, saveJson, audit, jobs, doms, apps, runners, projects, byName, busy, probe, makeBackup, pushAlert, doAction, appDir });
 const activity = require('./activity')({ run, jobs, tasks, getHistory: () => history, ops, conf });
 
 // Scheduled backups (default: daily) + alert when an app has no recent backup.
@@ -678,6 +689,14 @@ const server = http.createServer(async (req, res) => {
     if ((m = p.match(/^\/api\/domains\/(\w+)\/(update|delete|cert)$/)) && req.method === 'POST') {
       const b = await readBody(req);
       const r = m[2] === 'update' ? await doms.update(m[1], b, clientIp(req)) : m[2] === 'delete' ? await doms.remove(m[1], clientIp(req)) : await doms.issueCert(m[1], clientIp(req));
+      return send(res, r.status, r.body);
+    }
+    // ----- the projects behind the domains -----
+    if (p === '/api/sites' && req.method === 'GET') return send(res, 200, await sites.list(url.searchParams.get('fresh') === '1'));
+    if ((m = p.match(/^\/api\/sites\/(\w+)\/suggest$/)) && req.method === 'GET') { const r = await sites.suggest(m[1], url.searchParams.get('dir')); return send(res, r.status, r.body); }
+    if ((m = p.match(/^\/api\/sites\/(\w+)\/(deploy|link|unlink)$/)) && req.method === 'POST') {
+      const b = await readBody(req), who = clientIp(req);
+      const r = m[2] === 'deploy' ? sites.deploy(m[1], b, who) : m[2] === 'link' ? await sites.link(m[1], b, who) : sites.unlink(m[1], who);
       return send(res, r.status, r.body);
     }
     // ----- domains overview, certs, security, firewall -----
